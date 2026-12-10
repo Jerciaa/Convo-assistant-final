@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Mic,
   Square,
@@ -54,6 +54,7 @@ export default function DoctorWorkspace({ doctor }) {
   const [subtitleMode, setSubtitleMode] = useState("codemix");
   const [isRecording, setIsRecording] = useState(false);
   const [inVoiceCall, setInVoiceCall] = useState(false);
+  const [busyAction, setBusyAction] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
   const [soapForm, setSoapForm] = useState({
@@ -75,12 +76,33 @@ export default function DoctorWorkspace({ doctor }) {
   const appliedAnswerRef = useRef("");
   const appliedCandidateCountRef = useRef(0);
   const activeVisitIdRef = useRef("");
+  const inVoiceCallRef = useRef(false);
 
   useEffect(() => {
     activeVisitIdRef.current = activeVisit?._id || "";
   }, [activeVisit?._id]);
 
-  function teardownLocalMediaAndPeer() {
+  useEffect(() => {
+    inVoiceCallRef.current = inVoiceCall;
+  }, [inVoiceCall]);
+
+  const stopRecordingStream = useCallback(() => {
+    setIsRecording(false);
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore recorder stop errors
+      }
+    }
+    mediaRecorderRef.current = null;
+    if (recordStreamRef.current) {
+      recordStreamRef.current.getTracks().forEach((t) => t.stop());
+      recordStreamRef.current = null;
+    }
+  }, []);
+
+  const teardownLocalMediaAndPeer = useCallback(() => {
     if (pcRef.current) {
       pcRef.current.close();
       pcRef.current = null;
@@ -95,70 +117,74 @@ export default function DoctorWorkspace({ doctor }) {
     appliedAnswerRef.current = "";
     appliedCandidateCountRef.current = 0;
     setInVoiceCall(false);
-  }
-
-  function stopRecordingStream() {
-    setIsRecording(false);
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-      mediaRecorderRef.current.stop();
-    }
-    if (recordStreamRef.current) {
-      recordStreamRef.current.getTracks().forEach((t) => t.stop());
-      recordStreamRef.current = null;
-    }
-  }
+  }, []);
 
   function formatDialoguesFromTurns(turns = []) {
     return (turns || [])
       .filter((t) => t && (t.englishText || t.originalText))
-      .map(
-        (t) =>
-          `${t.role === "Doctor" ? "Doctor" : "Patient"}: ${t.englishText || t.originalText}`
-      )
+      .map((t) => {
+        const speakerLabel =
+          String(t.role || t.speaker || "").toLowerCase() === "patient"
+            ? "Patient"
+            : "Doctor";
+        return `${speakerLabel}: ${t.englishText || t.originalText}`;
+      })
       .join("\n");
   }
 
   function syncVisitState(visit) {
     setActiveVisit(visit);
-    const note = visit?.soapFinal?.subjective ? visit.soapFinal : visit?.soapDraft || {};
-    const computedDialogue =
-      visit?.dialogueSummary || formatDialoguesFromTurns(visit?.dialogues || []);
+    const consentActive =
+      visit?.consentStatus === "GRANTED" &&
+      visit?.doctorConsent === "GRANTED" &&
+      visit?.patientConsent === "GRANTED";
+    const note = consentActive
+      ? visit?.soapFinal?.subjective
+        ? visit.soapFinal
+        : visit?.soapDraft || {}
+      : {};
+    const computedDialogue = consentActive
+      ? visit?.dialogueSummary || formatDialoguesFromTurns(visit?.dialogues || [])
+      : "";
     setSoapForm((prev) => ({
       subjective: note.subjective || "",
       objective: note.objective || "",
       assessment: note.assessment || "",
       plan: note.plan || "",
       dialogueSummary: computedDialogue,
-      patientSummary: visit?.patientSummary ?? prev.patientSummary ?? "",
-      nextAppointment: visit?.nextAppointment ?? prev.nextAppointment ?? "",
+      patientSummary: consentActive ? visit?.patientSummary ?? prev.patientSummary ?? "" : "",
+      nextAppointment: consentActive ? visit?.nextAppointment ?? prev.nextAppointment ?? "" : "",
     }));
   }
 
-  async function refreshWorkspace(preferredVisitId = null) {
-    const [patientRes, visitRes] = await Promise.all([
-      apiRequest("/visits/patients"),
-      apiRequest("/visits"),
-    ]);
-    const loadedPatients = patientRes.patients || [];
-    const loadedVisits = visitRes.visits || [];
-    setPatients(loadedPatients);
-    setVisits(loadedVisits);
+  const refreshWorkspace = useCallback(
+    async (preferredVisitId = null) => {
+      const [patientRes, visitRes] = await Promise.all([
+        apiRequest("/visits/patients"),
+        apiRequest("/visits"),
+      ]);
+      const loadedPatients = patientRes.patients || [];
+      const loadedVisits = visitRes.visits || [];
+      setPatients(loadedPatients);
+      setVisits(loadedVisits);
 
-    if (!selectedPatientId && loadedPatients.length > 0) {
-      setSelectedPatientId(loadedPatients[0]._id);
-    }
-
-    const targetId = preferredVisitId || activeVisitIdRef.current;
-    if (targetId) {
-      const updated = loadedVisits.find((v) => v._id === targetId);
-      if (updated) {
-        if (!updated.callActive) {
-          teardownLocalMediaAndPeer();
-        }
-        syncVisitState(updated);
+      if (!selectedPatientId && loadedPatients.length > 0) {
+        setSelectedPatientId(loadedPatients[0]._id);
       }
-    }
-  }
+
+      const targetId = preferredVisitId || activeVisitIdRef.current;
+      if (targetId) {
+        const updated = loadedVisits.find((v) => v._id === targetId);
+        if (updated) {
+          if (!updated.callActive) {
+            teardownLocalMediaAndPeer();
+          }
+          syncVisitState(updated);
+        }
+      }
+    },
+    [selectedPatientId, teardownLocalMediaAndPeer]
+  );
 
   useEffect(() => {
     apiRequest("/visits/languages")
@@ -175,7 +201,7 @@ export default function DoctorWorkspace({ doctor }) {
       teardownLocalMediaAndPeer();
       stopRecordingStream();
     };
-  }, []);
+  }, [refreshWorkspace, teardownLocalMediaAndPeer, stopRecordingStream]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -187,11 +213,11 @@ export default function DoctorWorkspace({ doctor }) {
           if (!currentId) return;
           const current = list.find((v) => v._id === currentId);
           if (current) {
-            if (!current.callActive && inVoiceCall) {
+            if (!current.callActive && inVoiceCallRef.current) {
               teardownLocalMediaAndPeer();
               stopRecordingStream();
               setStatusMessage(
-                "Call ended. Consented dialogue summary is ready in Doctor: / Patient: format."
+                "Call cut. Consented dialogue summary is ready in Doctor: / Patient: format."
               );
             }
             setActiveVisit((prev) => {
@@ -226,7 +252,7 @@ export default function DoctorWorkspace({ doctor }) {
         .catch(() => {});
     }, 2500);
     return () => clearInterval(timer);
-  }, [inVoiceCall]);
+  }, [teardownLocalMediaAndPeer, stopRecordingStream]);
 
   useEffect(() => {
     const pc = pcRef.current;
@@ -268,45 +294,42 @@ export default function DoctorWorkspace({ doctor }) {
     }
   }
 
-  async function handleGrantOrReconsent() {
-    if (!activeVisit) return;
+  // Merged Consent / Revoke / Re-Consent toggle independent of call connection state
+  async function handleToggleConsent() {
+    if (!activeVisit || busyAction) return;
     setErrorMessage("");
-    try {
-      const res = await apiRequest(`/visits/${activeVisit._id}/consent/grant`, {
-        method: "POST",
-      });
-      syncVisitState(res.visit);
-      await refreshWorkspace(res.visit._id);
-      setStatusMessage(
-        res.visit.consentStatus === "GRANTED"
-          ? "Dual consent active on both Doctor and Patient sides. Transcription & SOAP capture enabled."
-          : "Doctor consent recorded/re-enabled. Awaiting Patient consent for active dual-consent capture."
-      );
-    } catch (err) {
-      setErrorMessage(err.message);
-    }
-  }
+    setBusyAction("consent");
+    const shouldGrant = activeVisit.doctorConsent !== "GRANTED";
+    const endpoint = shouldGrant ? "consent/grant" : "consent/revoke";
 
-  async function handleRevokeConsentMidCall() {
-    if (!activeVisit) return;
-    setErrorMessage("");
     try {
-      const res = await apiRequest(`/visits/${activeVisit._id}/consent/revoke`, {
+      const res = await apiRequest(`/visits/${activeVisit._id}/${endpoint}`, {
         method: "POST",
       });
       syncVisitState(res.visit);
       await refreshWorkspace(res.visit._id);
-      setStatusMessage(
-        "Recording/SOAP consent revoked. Voice call stays connected while unconsented/draft SOAP & transcription buffers are purged."
-      );
+      if (shouldGrant) {
+        setStatusMessage(
+          res.visit.consentStatus === "GRANTED"
+            ? "Dual consent active on both Doctor and Patient sides. Transcription & SOAP capture enabled."
+            : "Doctor consent enabled/re-consented. Awaiting Patient consent for active dual-consent capture."
+        );
+      } else {
+        setStatusMessage(
+          "Consent revoked. Voice call stays connected while unapproved SOAP & transcript data are purged (zero storage)."
+        );
+      }
     } catch (err) {
       setErrorMessage(err.message);
+    } finally {
+      setBusyAction("");
     }
   }
 
   async function handleWithdrawConsent() {
-    if (!activeVisit) return;
+    if (!activeVisit || busyAction) return;
     setErrorMessage("");
+    setBusyAction("withdraw");
     try {
       stopRecordingStream();
       teardownLocalMediaAndPeer();
@@ -318,69 +341,91 @@ export default function DoctorWorkspace({ doctor }) {
       await refreshWorkspace(null);
     } catch (err) {
       setErrorMessage(err.message);
+    } finally {
+      setBusyAction("");
     }
   }
 
-  async function handleStartCall() {
-    if (!activeVisit) return;
-    setErrorMessage("");
-    try {
-      const localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      callStreamRef.current = localStream;
+  async function connectImmediateVoiceCall() {
+    if (!activeVisit) return null;
+    const localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    callStreamRef.current = localStream;
 
-      const pc = new RTCPeerConnection(RTC_CONFIG);
-      pcRef.current = pc;
-      appliedAnswerRef.current = "";
-      appliedCandidateCountRef.current = 0;
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    pcRef.current = pc;
+    appliedAnswerRef.current = "";
+    appliedCandidateCountRef.current = 0;
 
-      localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
 
-      pc.ontrack = (event) => {
-        if (remoteAudioRef.current && event.streams[0]) {
-          remoteAudioRef.current.srcObject = event.streams[0];
-        }
-      };
+    pc.ontrack = (event) => {
+      if (remoteAudioRef.current && event.streams[0]) {
+        remoteAudioRef.current.srcObject = event.streams[0];
+        remoteAudioRef.current.play().catch(() => {});
+      }
+    };
 
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          apiRequest(`/visits/${activeVisit._id}/call/ice`, {
-            method: "POST",
-            body: JSON.stringify({ candidate: event.candidate }),
-          }).catch(() => {});
-        }
-      };
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        apiRequest(`/visits/${activeVisit._id}/call/ice`, {
+          method: "POST",
+          body: JSON.stringify({ candidate: event.candidate }),
+        }).catch(() => {});
+      }
+    };
 
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
 
-      const res = await apiRequest(`/visits/${activeVisit._id}/call/start`, {
-        method: "POST",
-        body: JSON.stringify({ offer }),
-      });
-      setInVoiceCall(true);
-      syncVisitState(res.visit);
-      setStatusMessage("WebRTC voice call started. Confirm recording/SOAP consent on both sides.");
-    } catch (err) {
-      teardownLocalMediaAndPeer();
-      setErrorMessage(err.message || "Could not start WebRTC call");
-    }
+    const res = await apiRequest(`/visits/${activeVisit._id}/call/start`, {
+      method: "POST",
+      body: JSON.stringify({ offer }),
+    });
+    setInVoiceCall(true);
+    return res.visit;
   }
 
-  async function handleHangupCall() {
-    if (!activeVisit) return;
+  async function cutCallForBothPortals() {
+    if (!activeVisit) return null;
     stopRecordingStream();
     teardownLocalMediaAndPeer();
+    const res = await apiRequest(`/visits/${activeVisit._id}/call/hangup`, {
+      method: "POST",
+    });
+    return res.visit;
+  }
+
+  // Single merged Call / Cut Call button
+  async function handleToggleCall() {
+    if (!activeVisit || busyAction) return;
+    setErrorMessage("");
+    setBusyAction("call");
+
+    const currentlyConnected = Boolean(activeVisit?.callActive || inVoiceCall);
+
     try {
-      const res = await apiRequest(`/visits/${activeVisit._id}/call/hangup`, {
-        method: "POST",
-      });
-      syncVisitState(res.visit);
-      await refreshWorkspace(res.visit._id);
-      setStatusMessage(
-        "Voice call ended across both portals. Role-labeled Doctor:/Patient: summary generated for consented turns."
-      );
+      if (!currentlyConnected) {
+        const updatedVisit = await connectImmediateVoiceCall();
+        if (updatedVisit) {
+          syncVisitState(updatedVisit);
+          await refreshWorkspace(updatedVisit._id);
+        }
+        setStatusMessage("Call connected immediately. Two-way voice audio is live.");
+      } else {
+        const updatedVisit = await cutCallForBothPortals();
+        if (updatedVisit) {
+          syncVisitState(updatedVisit);
+          await refreshWorkspace(updatedVisit._id);
+        }
+        setStatusMessage("Call cut for both Doctor and Patient portals.");
+      }
     } catch (err) {
-      setErrorMessage(err.message);
+      if (!currentlyConnected) {
+        teardownLocalMediaAndPeer();
+      }
+      setErrorMessage(err.message || "Call toggle failed");
+    } finally {
+      setBusyAction("");
     }
   }
 
@@ -399,7 +444,7 @@ export default function DoctorWorkspace({ doctor }) {
       body: formData,
     });
     if (res.stored === false) {
-      setStatusMessage("Consent inactive: audio processed in RAM only and not stored.");
+      setStatusMessage("Consent inactive: zero transcript or SOAP data stored.");
       return;
     }
     if (res.visit) {
@@ -443,7 +488,7 @@ export default function DoctorWorkspace({ doctor }) {
 
       recorder.start(3500);
       setIsRecording(true);
-      setStatusMessage("Live Doctor audio capture running with autonomous language identification.");
+      setStatusMessage("Live Doctor audio capture running with autonomous language detection.");
     } catch (err) {
       setErrorMessage(err.message || "Microphone access denied");
     }
@@ -533,6 +578,11 @@ export default function DoctorWorkspace({ doctor }) {
     patientConsentState === "GRANTED";
   const callIsActive = Boolean(activeVisit?.callActive || inVoiceCall);
   const verifyFlags = activeVisit?.soapDraft?.verifyFlags || [];
+
+  function getTurnRoleLabel(sub) {
+    const raw = String(sub?.speaker || sub?.role || sub?.label || "").toLowerCase();
+    return raw === "patient" ? "Patient:" : "Doctor:";
+  }
 
   function renderSubtitleLine(sub) {
     if (subtitleMode === "english") {
@@ -634,17 +684,20 @@ export default function DoctorWorkspace({ doctor }) {
                     {activeVisit.patientId?.name} ({activeVisit.patientId?.patientCode})
                   </h2>
                   <p className="muted">
-                    {activeVisit.visitType} · Auto Language Detection Active · Doctor:{" "}
+                    {activeVisit.visitType} · Autonomous Language Detection · Doctor:{" "}
                     {activeVisit.doctorId?.name || doctor.name}
                   </p>
                 </div>
                 <div className="status-group">
+                  <span className="badge">
+                    Call: {callIsActive ? "CONNECTED" : "DISCONNECTED"}
+                  </span>
                   <span className="badge">Doctor Consent: {doctorConsentState}</span>
                   <span className="badge">Patient Consent: {patientConsentState}</span>
                   <span
                     className={`badge ${dualConsentActive ? "badge-granted" : "badge-pending"}`}
                   >
-                    SOAP Capture: {dualConsentActive ? "ACTIVE" : "PAUSED / ZERO-STORAGE"}
+                    SOAP Storage: {dualConsentActive ? "ACTIVE" : "ZERO STORAGE"}
                   </span>
                   {Number(activeVisit.qualityScore || 0) > 0 && (
                     <span className="badge">Quality: {activeVisit.qualityScore}/100</span>
@@ -662,52 +715,49 @@ export default function DoctorWorkspace({ doctor }) {
               </div>
 
               <div className="action-bar">
+                {/* Single merged Call / Cut Call button */}
                 <button
                   type="button"
-                  className="btn btn-secondary"
-                  onClick={handleStartCall}
-                  disabled={callIsActive}
+                  className={`btn ${callIsActive ? "btn-danger" : "btn-secondary"}`}
+                  onClick={handleToggleCall}
+                  disabled={busyAction === "call"}
                 >
-                  <PhoneCall size={15} />
-                  {callIsActive ? "Voice Call Connected" : "Start Voice Call"}
+                  {callIsActive ? <PhoneOff size={15} /> : <PhoneCall size={15} />}
+                  {busyAction === "call"
+                    ? callIsActive
+                      ? "Cutting Call..."
+                      : "Connecting..."
+                    : callIsActive
+                    ? "Cut Call"
+                    : "Call"}
                 </button>
 
+                {/* Merged Consent / Revoke / Re-Consent toggle independent of call connection */}
                 <button
                   type="button"
-                  className="btn btn-ghost"
-                  onClick={handleHangupCall}
-                  disabled={!callIsActive && activeVisit.status !== "CALL_RINGING"}
+                  className={`btn ${doctorConsentState === "GRANTED" ? "btn-ghost" : "btn-success"}`}
+                  onClick={handleToggleConsent}
+                  disabled={busyAction === "consent"}
                 >
-                  <PhoneOff size={15} />
-                  End Voice Call
-                </button>
-
-                <button
-                  type="button"
-                  className="btn btn-success"
-                  onClick={handleGrantOrReconsent}
-                >
-                  <ShieldCheck size={15} />
-                  {doctorConsentState === "GRANTED"
-                    ? "Doctor Consent Active"
+                  {doctorConsentState === "GRANTED" ? (
+                    <ShieldOff size={15} />
+                  ) : (
+                    <ShieldCheck size={15} />
+                  )}
+                  {busyAction === "consent"
+                    ? "Updating Consent..."
+                    : doctorConsentState === "GRANTED"
+                    ? "Revoke Consent"
                     : doctorConsentState === "REVOKED"
-                    ? "Doctor Re-Consent"
-                    : "Grant Doctor Consent"}
-                </button>
-
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={handleRevokeConsentMidCall}
-                >
-                  <ShieldOff size={15} />
-                  Revoke Recording Consent (Keep Call)
+                    ? "Re-Consent"
+                    : "Grant Consent"}
                 </button>
 
                 <button
                   type="button"
                   className="btn btn-danger"
                   onClick={handleWithdrawConsent}
+                  disabled={busyAction === "withdraw"}
                 >
                   <Trash2 size={15} />
                   Withdraw & Purge Visit
@@ -741,7 +791,7 @@ export default function DoctorWorkspace({ doctor }) {
             <div className="card">
               <div className="card-head-row">
                 <h3>
-                  <Languages size={18} /> Live Multilingual Subtitles & Language Switcher
+                  <Languages size={18} /> Live Bidirectional Subtitles (Doctor & Patient)
                 </h3>
                 <div className="inline-controls">
                   <select
@@ -790,7 +840,7 @@ export default function DoctorWorkspace({ doctor }) {
                 </div>
               </div>
 
-              {(activeVisit.detectedLanguages || []).length > 0 && (
+              {(activeVisit.detectedLanguages || []).length > 0 && dualConsentActive && (
                 <div className="lang-tags">
                   {(activeVisit.detectedLanguages || []).map((code) => (
                     <span key={code} className="badge">
@@ -801,22 +851,25 @@ export default function DoctorWorkspace({ doctor }) {
               )}
 
               <div className="subtitle-feed">
-                {(activeVisit.subtitles || []).length === 0 ? (
+                {!dualConsentActive || (activeVisit.subtitles || []).length === 0 ? (
                   <div className="muted">
-                    No active consented subtitles stored. Both Doctor and Patient consent must be
-                    active to record subtitles or SOAP notes.
+                    {!dualConsentActive
+                      ? "Consent is off: zero transcript or SOAP data is stored while consent is pending or revoked."
+                      : "No subtitles yet. Both Doctor and Patient turns appear labeled as Doctor: or Patient:."}
                   </div>
                 ) : (
                   (activeVisit.subtitles || []).map((sub, idx) => (
                     <div key={idx} className="subtitle-row">
                       <div className="subtitle-meta">
-                        <strong>{sub.speaker}</strong>
+                        <strong>{getTurnRoleLabel(sub)}</strong>
                         <span>
                           Auto-Lang: {sub.detectedLanguage || "unknown"} →{" "}
                           {sub.targetLanguage || targetLanguage}
                         </span>
                       </div>
-                      <div className="subtitle-original">{renderSubtitleLine(sub)}</div>
+                      <div className="subtitle-original">
+                        <strong>{getTurnRoleLabel(sub)}</strong> {renderSubtitleLine(sub)}
+                      </div>
                     </div>
                   ))
                 )}
@@ -835,7 +888,7 @@ export default function DoctorWorkspace({ doctor }) {
                 readOnly
                 aria-readonly="true"
                 placeholder={"Doctor: ...\nPatient: ..."}
-                value={soapForm.dialogueSummary}
+                value={dualConsentActive ? soapForm.dialogueSummary : ""}
               />
             </div>
 
@@ -915,9 +968,7 @@ export default function DoctorWorkspace({ doctor }) {
                   <input
                     type="text"
                     value={soapForm.nextAppointment}
-                    onChange={(e) =>
-                      setSoapForm({ ...soapForm, nextAppointment: e.target.value })
-                    }
+                    onChange={(e) => setSoapForm({ ...soapForm, nextAppointment: e.target.value })}
                   />
                 </label>
               </div>

@@ -37,12 +37,12 @@ function syncConsentState(visit) {
   } else if (anyRevoked) {
     visit.consentStatus = "REVOKED";
     if (visit.status === "READY_TO_RECORD" || visit.status === "DRAFT_READY") {
-      visit.status = "CONSENT_REQUIRED";
+      visit.status = visit.callActive ? "IN_CALL" : "CONSENT_REQUIRED";
     }
   } else {
     visit.consentStatus = "PENDING";
     if (visit.status === "READY_TO_RECORD") {
-      visit.status = "CONSENT_REQUIRED";
+      visit.status = visit.callActive ? "IN_CALL" : "CONSENT_REQUIRED";
     }
   }
 }
@@ -116,17 +116,28 @@ async function finalizeCallTermination(visit, actorRole) {
       patientName: visit.patientId?.name || "",
       actorRole,
       details:
-        "Generated role-labeled Doctor:/Patient: dialogue summary automatically on call end.",
+        "Generated role-labeled Doctor:/Patient: dialogue summary automatically on call cut.",
     });
   }
 
   return visit;
 }
 
+function resolveSpeakerLabel(rawSpeaker, fallbackRole = "Doctor") {
+  const val = String(rawSpeaker || fallbackRole || "").toLowerCase();
+  if (val === "patient") return "Patient";
+  return "Doctor";
+}
+
 router.use(authenticate, authorizeRoles("doctor", "admin"));
 
 router.get("/languages", (_req, res) => {
-  return res.json({ languages: aiService.getSupportedLanguages() });
+  return res.json({
+    autonomousDetection: true,
+    languageCode: "unknown",
+    mode: "codemix",
+    languages: aiService.getSupportedLanguages(),
+  });
 });
 
 router.get("/patients", async (_req, res) => {
@@ -184,6 +195,7 @@ router.post("/", async (req, res) => {
   }
 });
 
+// Immediate two-way call connection (no ringing wait)
 router.post("/:id/call/start", async (req, res) => {
   try {
     const visit = await Visit.findById(req.params.id);
@@ -197,7 +209,7 @@ router.post("/:id/call/start", async (req, res) => {
     visit.callStartedAt = new Date();
     visit.callEndedAt = null;
     if (!["APPROVED", "REJECTED"].includes(visit.status)) {
-      visit.status = "CALL_RINGING";
+      visit.status = "IN_CALL";
     }
     await visit.save();
 
@@ -207,6 +219,40 @@ router.post("/:id/call/start", async (req, res) => {
     return res.json({ visit: populated });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Failed to start call" });
+  }
+});
+
+// Unified call toggle endpoint: { active: true } connects immediately, { active: false } cuts call for both sides
+router.post("/:id/call/toggle", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id).populate("patientId", "-passwordHash");
+    if (!visit) return res.status(404).json({ error: "Visit not found" });
+
+    const wantActive =
+      typeof req.body?.active === "boolean" ? req.body.active : !visit.callActive;
+
+    if (wantActive) {
+      visit.webrtcOffer = req.body?.offer || visit.webrtcOffer;
+      visit.webrtcAnswer = null;
+      visit.doctorIceCandidates = [];
+      visit.patientIceCandidates = [];
+      visit.callActive = true;
+      visit.callStartedAt = new Date();
+      visit.callEndedAt = null;
+      if (!["APPROVED", "REJECTED"].includes(visit.status)) {
+        visit.status = "IN_CALL";
+      }
+      await visit.save();
+    } else {
+      await finalizeCallTermination(visit, req.auth.role || "doctor");
+    }
+
+    const populated = await Visit.findById(visit._id)
+      .populate("patientId", "-passwordHash")
+      .populate("doctorId", "-passwordHash");
+    return res.json({ visit: populated });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || "Failed to toggle call" });
   }
 });
 
@@ -257,6 +303,7 @@ router.post("/:id/call/end", async (req, res) => {
   }
 });
 
+// Consent endpoints operate independently of callActive (before call, during active call, or after call)
 router.post("/:id/consent/grant", async (req, res) => {
   try {
     const visit = await Visit.findById(req.params.id).populate("patientId");
@@ -274,7 +321,7 @@ router.post("/:id/consent/grant", async (req, res) => {
       actorRole: "doctor",
       details:
         visit.consentStatus === "GRANTED"
-          ? "Doctor granted/re-consented; dual consent active for in-memory transcription and SOAP generation."
+          ? "Doctor granted/re-consented; dual consent active for transcription and SOAP generation."
           : "Doctor granted/re-consented; awaiting patient consent before storing transcription or SOAP data.",
     });
 
@@ -304,7 +351,7 @@ router.post("/:id/consent/revoke", async (req, res) => {
       patientName: visit.patientId?.name || "",
       actorRole: "doctor",
       details:
-        "Doctor revoked recording/SOAP consent mid-call; voice call remains active while unapproved SOAP and transcript buffers are purged.",
+        "Doctor revoked consent; voice call state untouched while unapproved SOAP and transcript buffers are purged (zero storage).",
     });
 
     const populated = await Visit.findById(visit._id)
@@ -351,41 +398,58 @@ router.post("/:id/subtitle-chunk", upload.single("audio"), async (req, res) => {
       return res.status(400).json({ error: "Audio chunk is required" });
     }
 
+    // Strict zero storage of transcript/SOAP data when consent is not active
     if (!isDualConsentActive(visit)) {
+      purgeUnconsentedSoapAndBuffers(visit);
       return res.status(200).json({
         stored: false,
         reason: "CONSENT_INACTIVE",
         subtitle: null,
-        subtitles: visit.subtitles || [],
-        dialogues: visit.dialogues || [],
-        dialogueSummary: visit.dialogueSummary || "",
-        detectedLanguages: visit.detectedLanguages || [],
+        subtitles: [],
+        dialogues: [],
+        dialogueSummary: "",
+        detectedLanguages: [],
         visit,
       });
     }
 
+    const speaker = resolveSpeakerLabel(req.body?.speaker, "Doctor");
     const timestampMs = Number(req.body?.timestampMs || 0);
     const targetLanguage = req.body?.targetLanguage || "en-IN";
-    const mode = req.body?.mode || "codemix";
 
     const chunkOut = await aiService.transcribeAudioChunk({
       buffer: audioBuffer,
       mimeType: req.file.mimetype || "audio/webm",
       filename: req.file.originalname || "chunk.webm",
-      speaker: "Doctor",
-      portalRole: "doctor",
+      speaker,
+      portalRole: speaker.toLowerCase(),
       patient: visit.patientId || {},
       visitType: visit.visitType,
+      languageCode: "unknown",
       targetLanguage,
-      mode,
+      mode: "codemix",
       timestampMs,
     });
 
     if (chunkOut.subtitle && chunkOut.subtitle.originalText) {
-      visit.subtitles.push(chunkOut.subtitle);
-      if (chunkOut.dialogueTurn) {
-        visit.dialogues.push(chunkOut.dialogueTurn);
-      }
+      const subtitleWithSpeaker = {
+        ...chunkOut.subtitle,
+        speaker,
+        label: speaker,
+      };
+      const dialogueWithSpeaker = chunkOut.dialogueTurn
+        ? { ...chunkOut.dialogueTurn, speaker }
+        : {
+            speaker,
+            text: chunkOut.subtitle.englishText || chunkOut.subtitle.originalText,
+            originalText: chunkOut.subtitle.originalText,
+            language: chunkOut.detectedLanguage || "unknown",
+            timestampMs,
+          };
+
+      visit.subtitles.push(subtitleWithSpeaker);
+      visit.dialogues.push(dialogueWithSpeaker);
+
       if (
         chunkOut.detectedLanguage &&
         chunkOut.detectedLanguage !== "unknown" &&
@@ -394,6 +458,7 @@ router.post("/:id/subtitle-chunk", upload.single("audio"), async (req, res) => {
       ) {
         visit.detectedLanguages.push(chunkOut.detectedLanguage);
       }
+
       visit.transcript = aiService.subtitlePlugin.formatTranscriptFromSubtitles(visit.subtitles);
       visit.dialogueSummary = aiService.formatDialogues(visit.dialogues);
       visit.englishTranscript = visit.dialogueSummary || visit.transcript;
@@ -406,7 +471,7 @@ router.post("/:id/subtitle-chunk", upload.single("audio"), async (req, res) => {
 
     return res.json({
       stored: true,
-      subtitle: chunkOut.subtitle || null,
+      subtitle: populated.subtitles[populated.subtitles.length - 1] || null,
       subtitles: populated.subtitles,
       dialogues: populated.dialogues,
       dialogueSummary: populated.dialogueSummary,
@@ -432,7 +497,9 @@ router.post("/:id/process-audio", upload.single("audio"), async (req, res) => {
       return res.status(400).json({ error: "Audio file or recording is required" });
     }
 
+    // Strict zero storage of transcript/SOAP data when consent is not active
     if (!isDualConsentActive(visit)) {
+      purgeUnconsentedSoapAndBuffers(visit);
       const populated = await Visit.findById(visit._id)
         .populate("patientId", "-passwordHash")
         .populate("doctorId", "-passwordHash");
@@ -443,19 +510,22 @@ router.post("/:id/process-audio", upload.single("audio"), async (req, res) => {
       });
     }
 
+    const speaker = resolveSpeakerLabel(req.body?.speaker, "Doctor");
     const targetLanguage = req.body?.targetLanguage || "en-IN";
 
     const sttBundle = await aiService.transcribeAudioBuffer({
       buffer: audioBuffer,
       mimeType: req.file.mimetype || "audio/webm",
       filename: req.file.originalname || "consultation.webm",
-      speaker: "Doctor",
-      portalRole: "doctor",
+      speaker,
+      portalRole: speaker.toLowerCase(),
       patient: visit.patientId || {},
       visitType: visit.visitType,
       existingSubtitles: visit.subtitles || [],
       existingDialogues: visit.dialogues || [],
+      languageCode: "unknown",
       targetLanguage,
+      mode: "codemix",
     });
 
     visit.subtitles = sttBundle.subtitles;
@@ -495,8 +565,8 @@ router.post("/:id/process-audio", upload.single("audio"), async (req, res) => {
       patientId: visit.patientId?._id || null,
       patientName: visit.patientId?.name || "",
       actorRole: "system",
-      details: `Multilingual dialogue generated (${
-        visit.detectedLanguages.join(", ") || "auto"
+      details: `Autonomous multilingual dialogue generated (${
+        visit.detectedLanguages.join(", ") || "unknown"
       }). Raw audio wiped from memory.`,
     });
 

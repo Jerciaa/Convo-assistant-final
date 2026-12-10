@@ -1,4 +1,6 @@
-const SUPPORTED_LANGUAGES = [
+import { EventEmitter } from "events";
+
+export const SUPPORTED_LANGUAGES = [
   { code: "en-IN", label: "English" },
   { code: "hi-IN", label: "Hindi" },
   { code: "ta-IN", label: "Tamil" },
@@ -11,9 +13,9 @@ const SUPPORTED_LANGUAGES = [
   { code: "pa-IN", label: "Punjabi" },
 ];
 
-const LATENCY_SLA_MS = 90000;
+export const LATENCY_SLA_MS = 90000;
 
-class SubtitleStreamPlugin {
+export class SubtitleStreamPlugin {
   formatTranscriptFromSubtitles(subtitles = []) {
     return (subtitles || [])
       .map((s) => {
@@ -26,7 +28,7 @@ class SubtitleStreamPlugin {
   }
 }
 
-class AiService {
+export class AiService {
   constructor() {
     this.subtitlePlugin = new SubtitleStreamPlugin();
   }
@@ -481,4 +483,376 @@ class AiService {
   }
 }
 
+export class CallSession extends EventEmitter {
+  constructor(
+    {
+      sessionId,
+      callId,
+      patient = {},
+      visitType = "Primary Care Follow-up",
+      targetLanguage = "en-IN",
+      metadata = {},
+    },
+    aiService
+  ) {
+    super();
+    this.sessionId = sessionId;
+    this.callId = callId || sessionId;
+    this.patient = patient || {};
+    this.visitType = visitType;
+    this.targetLanguage = targetLanguage;
+    this.metadata = metadata || {};
+    this.aiService = aiService;
+
+    this.status = "created"; // created | active | ended
+    this.createdAt = Date.now();
+    this.updatedAt = this.createdAt;
+    this.endedAt = null;
+    this.endReason = null;
+
+    this.subtitles = [];
+    this.dialogues = [];
+    this.detectedLanguages = [];
+    this.totalAudioSeconds = 0;
+    this.totalCostUsd = 0;
+    this.latestSoapNote = null;
+
+    this._queue = Promise.resolve();
+  }
+
+  start() {
+    if (this.status === "ended") return this;
+    this.status = "active";
+    this.updatedAt = Date.now();
+    this.emit("started", this.getSnapshot());
+    return this;
+  }
+
+  getTranscript() {
+    return this.aiService.subtitlePlugin.formatTranscriptFromSubtitles(this.subtitles);
+  }
+
+  getDialogueSummary() {
+    return this.aiService.formatDialogues(this.dialogues);
+  }
+
+  getEnglishNormalizedTranscript() {
+    const summary = this.getDialogueSummary();
+    return summary || this.getTranscript();
+  }
+
+  _enqueue(taskFn) {
+    const next = this._queue.then(taskFn, taskFn);
+    this._queue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  async addAudioChunk({
+    buffer,
+    mimeType,
+    filename,
+    speaker = "Doctor",
+    portalRole = "doctor",
+    targetLanguage,
+    timestampMs = Date.now(),
+    audioSeconds = 0,
+  }) {
+    if (this.status === "ended") {
+      throw new Error(`CallSession ${this.sessionId} has already ended`);
+    }
+    if (this.status === "created") {
+      this.start();
+    }
+
+    return this._enqueue(async () => {
+      const effectiveLang = targetLanguage || this.targetLanguage || "en-IN";
+      const result = await this.aiService.transcribeAudioChunk({
+        buffer,
+        mimeType,
+        filename,
+        speaker,
+        portalRole,
+        targetLanguage: effectiveLang,
+        timestampMs,
+      });
+
+      this.subtitles.push(result.subtitle);
+      this.dialogues.push(result.dialogueTurn);
+
+      if (
+        result.detectedLanguage &&
+        result.detectedLanguage !== "unknown" &&
+        result.detectedLanguage !== "auto" &&
+        !this.detectedLanguages.includes(result.detectedLanguage)
+      ) {
+        this.detectedLanguages.push(result.detectedLanguage);
+      }
+
+      const sec = Math.max(0, Number(audioSeconds) || 0);
+      this.totalAudioSeconds += sec;
+      const textChars = (
+        result.subtitle.originalText + (result.subtitle.translatedText || "")
+      ).length;
+      this.totalCostUsd = Number(
+        (
+          this.totalCostUsd +
+          this.aiService.estimateCostUsd({
+            audioSeconds: sec,
+            textChars,
+            fallbackUsed: false,
+          })
+        ).toFixed(6)
+      );
+
+      this.updatedAt = Date.now();
+
+      const payload = {
+        sessionId: this.sessionId,
+        callId: this.callId,
+        subtitle: result.subtitle,
+        dialogueTurn: result.dialogueTurn,
+        detectedLanguage: result.detectedLanguage,
+        transcript: this.getTranscript(),
+        dialogueSummary: this.getDialogueSummary(),
+        detectedLanguages: [...this.detectedLanguages],
+      };
+
+      this.emit("subtitle", payload);
+      return payload;
+    });
+  }
+
+  async addAudioBuffer({
+    buffer,
+    mimeType,
+    filename,
+    speaker = "Doctor",
+    portalRole = "doctor",
+    targetLanguage,
+    audioSeconds = 0,
+  }) {
+    if (this.status === "ended") {
+      throw new Error(`CallSession ${this.sessionId} has already ended`);
+    }
+    if (this.status === "created") {
+      this.start();
+    }
+
+    return this._enqueue(async () => {
+      const effectiveLang = targetLanguage || this.targetLanguage || "en-IN";
+      const out = await this.aiService.transcribeAudioBuffer({
+        buffer,
+        mimeType,
+        filename,
+        speaker,
+        portalRole,
+        existingSubtitles: this.subtitles,
+        existingDialogues: this.dialogues,
+        targetLanguage: effectiveLang,
+      });
+
+      this.subtitles = out.subtitles;
+      this.dialogues = out.dialogues;
+      this.detectedLanguages = out.detectedLanguages;
+
+      const sec = Math.max(0, Number(audioSeconds) || 0);
+      this.totalAudioSeconds += sec;
+      const lastSub = this.subtitles[this.subtitles.length - 1];
+      const textChars = lastSub
+        ? (lastSub.originalText + (lastSub.translatedText || "")).length
+        : 0;
+      this.totalCostUsd = Number(
+        (
+          this.totalCostUsd +
+          this.aiService.estimateCostUsd({
+            audioSeconds: sec,
+            textChars,
+            fallbackUsed: false,
+          })
+        ).toFixed(6)
+      );
+
+      this.updatedAt = Date.now();
+      this.emit("transcriptUpdated", {
+        sessionId: this.sessionId,
+        callId: this.callId,
+        ...out,
+      });
+
+      return out;
+    });
+  }
+
+  async generateSoapNote({ patient, visitType } = {}) {
+    const note = await this.aiService.generateGroundedSoapNote({
+      transcript: this.getTranscript(),
+      englishNormalizedTranscript: this.getEnglishNormalizedTranscript(),
+      dialogueSummary: this.getDialogueSummary(),
+      patient: patient || this.patient,
+      visitType: visitType || this.visitType,
+    });
+
+    this.latestSoapNote = note;
+    this.totalCostUsd = Number(
+      (this.totalCostUsd + (note.estimatedCostUsd || 0)).toFixed(6)
+    );
+    this.updatedAt = Date.now();
+    this.emit("soapGenerated", {
+      sessionId: this.sessionId,
+      callId: this.callId,
+      note,
+    });
+
+    return note;
+  }
+
+  getSnapshot() {
+    return {
+      sessionId: this.sessionId,
+      callId: this.callId,
+      status: this.status,
+      visitType: this.visitType,
+      targetLanguage: this.targetLanguage,
+      metadata: this.metadata,
+      patient: this.patient,
+      createdAt: this.createdAt,
+      updatedAt: this.updatedAt,
+      endedAt: this.endedAt,
+      endReason: this.endReason,
+      subtitles: [...this.subtitles],
+      dialogues: [...this.dialogues],
+      transcript: this.getTranscript(),
+      dialogueSummary: this.getDialogueSummary(),
+      englishNormalizedTranscript: this.getEnglishNormalizedTranscript(),
+      detectedLanguages: [...this.detectedLanguages],
+      totalAudioSeconds: this.totalAudioSeconds,
+      totalCostUsd: this.totalCostUsd,
+      latestSoapNote: this.latestSoapNote,
+    };
+  }
+
+  end(reason = "completed") {
+    if (this.status === "ended") {
+      return this.getSnapshot();
+    }
+    this.status = "ended";
+    this.endReason = reason;
+    this.endedAt = Date.now();
+    this.updatedAt = this.endedAt;
+
+    const snapshot = this.getSnapshot();
+    this.emit("ended", snapshot);
+    this.removeAllListeners();
+    return snapshot;
+  }
+}
+
+export class CallSessionManager extends EventEmitter {
+  constructor(aiService) {
+    super();
+    this.aiService = aiService;
+    this.sessionsById = new Map();
+    this.sessionIdByCallId = new Map();
+  }
+
+  createSession(config = {}, { autoStart = true } = {}) {
+    const sessionId =
+      config.sessionId ||
+      `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const callId = config.callId || sessionId;
+
+    if (this.sessionsById.has(sessionId)) {
+      throw new Error(`CallSession already exists: ${sessionId}`);
+    }
+
+    const existingCallSessionId = this.sessionIdByCallId.get(callId);
+    if (existingCallSessionId) {
+      this.endSession(existingCallSessionId, "replaced_by_new_call");
+    }
+
+    const session = new CallSession(
+      { ...config, sessionId, callId },
+      this.aiService
+    );
+
+    this.sessionsById.set(sessionId, session);
+    this.sessionIdByCallId.set(callId, sessionId);
+
+    session.on("ended", (snapshot) => {
+      this._cleanup(sessionId, callId);
+      this.emit("sessionEnded", snapshot);
+    });
+
+    session.on("subtitle", (payload) => {
+      this.emit("subtitle", payload);
+    });
+
+    session.on("soapGenerated", (payload) => {
+      this.emit("soapGenerated", payload);
+    });
+
+    if (autoStart) {
+      session.start();
+    }
+
+    this.emit("sessionCreated", session.getSnapshot());
+    return session;
+  }
+
+  getSession(sessionId) {
+    if (!sessionId) return undefined;
+    return this.sessionsById.get(sessionId);
+  }
+
+  getSessionByCallId(callId) {
+    if (!callId) return undefined;
+    const sessionId = this.sessionIdByCallId.get(callId);
+    return sessionId ? this.sessionsById.get(sessionId) : undefined;
+  }
+
+  getOrCreateSession(config = {}) {
+    const existing =
+      (config.sessionId && this.getSession(config.sessionId)) ||
+      (config.callId && this.getSessionByCallId(config.callId));
+    if (existing && existing.status !== "ended") {
+      return existing;
+    }
+    return this.createSession(config);
+  }
+
+  listActiveSessions() {
+    return Array.from(this.sessionsById.values()).filter(
+      (s) => s.status !== "ended"
+    );
+  }
+
+  endSession(sessionId, reason = "closed_by_manager") {
+    const session = this.sessionsById.get(sessionId);
+    if (!session) return null;
+    const snapshot = session.end(reason);
+    this._cleanup(session.sessionId, session.callId);
+    return snapshot;
+  }
+
+  endAllSessions(reason = "shutdown") {
+    const snapshots = [];
+    for (const session of Array.from(this.sessionsById.values())) {
+      snapshots.push(session.end(reason));
+      this._cleanup(session.sessionId, session.callId);
+    }
+    return snapshots;
+  }
+
+  _cleanup(sessionId, callId) {
+    this.sessionsById.delete(sessionId);
+    if (this.sessionIdByCallId.get(callId) === sessionId) {
+      this.sessionIdByCallId.delete(callId);
+    }
+  }
+}
+
 export const aiService = new AiService();
+export const callSessionManager = new CallSessionManager(aiService);

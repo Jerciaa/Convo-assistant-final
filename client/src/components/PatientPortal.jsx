@@ -1,16 +1,14 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  PhoneIncoming,
+  PhoneCall,
   PhoneOff,
-  Calendar,
-  Trash2,
-  CheckCircle,
-  Mic,
-  Square,
   ShieldCheck,
   ShieldOff,
+  Trash2,
   Languages,
-  MessageSquareText,
+  Calendar,
+  FileCheck2,
+  UserCheck,
 } from "lucide-react";
 import { apiRequest } from "../api.js";
 
@@ -31,83 +29,190 @@ const RTC_CONFIG = {
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
 };
 
-export default function PatientPortal({ patient }) {
-  const [dashboard, setDashboard] = useState({
-    patient,
-    callLogs: [],
-    appointments: [],
-  });
+export default function PatientPortal({ patient: initialPatient }) {
+  const [patient, setPatient] = useState(initialPatient || null);
+  const [callLogs, setCallLogs] = useState([]);
+  const [appointments, setAppointments] = useState([]);
   const [languages, setLanguages] = useState(DEFAULT_LANGUAGES);
+  const [selectedCallId, setSelectedCallId] = useState("");
   const [targetLanguage, setTargetLanguage] = useState("en-IN");
   const [subtitleMode, setSubtitleMode] = useState("codemix");
   const [availabilityStatus, setAvailabilityStatus] = useState(
-    patient?.availabilityStatus || "AVAILABLE_NOW"
+    initialPatient?.availabilityStatus || "AVAILABLE_NOW"
   );
-  const [availabilityNote, setAvailabilityNote] = useState(patient?.availabilityNote || "");
-  const [inCallVisitId, setInCallVisitId] = useState(null);
-  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [availabilityNote, setAvailabilityNote] = useState(
+    initialPatient?.availabilityNote || ""
+  );
+  const [inVoiceCall, setInVoiceCall] = useState(false);
+  const [busyAction, setBusyAction] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
 
+  const callStreamRef = useRef(null);
   const pcRef = useRef(null);
-  const localStreamRef = useRef(null);
-  const speechStreamRef = useRef(null);
-  const speechRecorderRef = useRef(null);
   const remoteAudioRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const chunkIntervalRef = useRef(null);
+  const appliedOfferRef = useRef("");
   const appliedCandidateCountRef = useRef(0);
-  const inCallVisitIdRef = useRef(null);
+  const selectedCallIdRef = useRef("");
+  const inVoiceCallRef = useRef(false);
 
   useEffect(() => {
-    inCallVisitIdRef.current = inCallVisitId;
-  }, [inCallVisitId]);
+    selectedCallIdRef.current = selectedCallId || "";
+  }, [selectedCallId]);
 
-  function stopPatientSpeechCapture() {
-    setIsSpeaking(false);
-    if (speechRecorderRef.current && speechRecorderRef.current.state !== "inactive") {
-      speechRecorderRef.current.stop();
-    }
-    if (speechStreamRef.current) {
-      speechStreamRef.current.getTracks().forEach((t) => t.stop());
-      speechStreamRef.current = null;
-    }
-  }
+  useEffect(() => {
+    inVoiceCallRef.current = inVoiceCall;
+  }, [inVoiceCall]);
 
-  function cleanupPatientCallMedia() {
-    stopPatientSpeechCapture();
+  const stopSubtitleRecorder = useCallback(() => {
+    if (chunkIntervalRef.current) {
+      clearInterval(chunkIntervalRef.current);
+      chunkIntervalRef.current = null;
+    }
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== "inactive"
+    ) {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore recorder stop errors
+      }
+    }
+    mediaRecorderRef.current = null;
+  }, []);
+
+  const teardownVoiceCall = useCallback(() => {
+    stopSubtitleRecorder();
     if (pcRef.current) {
       pcRef.current.close();
       pcRef.current = null;
     }
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((t) => t.stop());
-      localStreamRef.current = null;
+    if (callStreamRef.current) {
+      callStreamRef.current.getTracks().forEach((track) => track.stop());
+      callStreamRef.current = null;
     }
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
     }
+    appliedOfferRef.current = "";
     appliedCandidateCountRef.current = 0;
-    setInCallVisitId(null);
-  }
+    setInVoiceCall(false);
+  }, [stopSubtitleRecorder]);
 
-  async function loadDashboard() {
-    const data = await apiRequest("/patient-portal/dashboard");
-    setDashboard(data);
-    if (data.patient?.availabilityStatus) {
-      setAvailabilityStatus(data.patient.availabilityStatus);
-    }
-    if (typeof data.patient?.availabilityNote === "string") {
-      setAvailabilityNote(data.patient.availabilityNote);
-    }
+  const activeCall =
+    callLogs.find((c) => String(c.id) === String(selectedCallId)) ||
+    callLogs[0] ||
+    null;
 
-    const activeId = inCallVisitIdRef.current;
-    if (activeId) {
-      const currentCall = (data.callLogs || []).find((c) => String(c.id) === String(activeId));
-      if (!currentCall || !currentCall.callActive) {
-        cleanupPatientCallMedia();
-        setStatusMessage("Call ended.");
+  const patientConsentState = activeCall?.patientConsent || "PENDING";
+  const doctorConsentState = activeCall?.doctorConsent || "PENDING";
+  const dualConsentActive = Boolean(
+    activeCall &&
+      activeCall.consentStatus === "GRANTED" &&
+      doctorConsentState === "GRANTED" &&
+      patientConsentState === "GRANTED"
+  );
+  const callIsActive = Boolean(activeCall?.callActive || inVoiceCall);
+
+  const sendPatientSubtitleChunk = useCallback(
+    async (visitId, blob) => {
+      if (!visitId || !blob || blob.size === 0) return;
+      if (!dualConsentActive) return;
+
+      const formData = new FormData();
+      formData.append("audio", blob, "patient-turn.webm");
+      formData.append("speaker", "Patient");
+      formData.append("languageCode", "unknown");
+      formData.append("targetLanguage", targetLanguage);
+      formData.append("mode", subtitleMode);
+      formData.append("timestampMs", String(Date.now()));
+
+      try {
+        const res = await apiRequest(
+          `/patient-portal/visits/${visitId}/subtitle-chunk`,
+          {
+            method: "POST",
+            body: formData,
+          }
+        );
+        if (res?.stored === false) return;
+        if (Array.isArray(res?.subtitles)) {
+          setCallLogs((prev) =>
+            prev.map((item) =>
+              String(item.id) === String(visitId)
+                ? {
+                    ...item,
+                    subtitles: res.subtitles,
+                    dialogues: res.dialogues || item.dialogues,
+                    detectedLanguages:
+                      res.detectedLanguages || item.detectedLanguages,
+                  }
+                : item
+            )
+          );
+        }
+      } catch {
+        // Ignore single-chunk upload errors
       }
+    },
+    [dualConsentActive, targetLanguage, subtitleMode]
+  );
+
+  const startStreamSubtitleRecorder = useCallback(
+    (visitId, stream) => {
+      stopSubtitleRecorder();
+      if (!stream || typeof MediaRecorder === "undefined") return;
+
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : "audio/webm";
+      const recorder = new MediaRecorder(stream, { mimeType });
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0 && dualConsentActive) {
+          sendPatientSubtitleChunk(visitId, event.data);
+        }
+      };
+
+      recorder.start();
+      chunkIntervalRef.current = setInterval(() => {
+        if (
+          mediaRecorderRef.current &&
+          mediaRecorderRef.current.state === "recording"
+        ) {
+          mediaRecorderRef.current.requestData();
+        }
+      }, 3500);
+    },
+    [stopSubtitleRecorder, dualConsentActive, sendPatientSubtitleChunk]
+  );
+
+  const loadDashboard = useCallback(async () => {
+    const data = await apiRequest("/patient-portal/dashboard");
+    if (data.patient) {
+      setPatient(data.patient);
+      setAvailabilityStatus(data.patient.availabilityStatus || "AVAILABLE_NOW");
+      setAvailabilityNote(data.patient.availabilityNote || "");
     }
-  }
+    const logs = Array.isArray(data.callLogs) ? data.callLogs : [];
+    setCallLogs(logs);
+    setAppointments(Array.isArray(data.appointments) ? data.appointments : []);
+
+    const currentId = selectedCallIdRef.current;
+    if (currentId) {
+      const match = logs.find((item) => String(item.id) === String(currentId));
+      if (match && !match.callActive && inVoiceCallRef.current) {
+        teardownVoiceCall();
+        setStatusMessage("Call cut. Both portals are now disconnected.");
+      }
+    } else if (logs.length > 0) {
+      setSelectedCallId(String(logs[0].id));
+    }
+  }, [teardownVoiceCall]);
 
   useEffect(() => {
     apiRequest("/patient-portal/languages")
@@ -119,456 +224,515 @@ export default function PatientPortal({ patient }) {
       .catch(() => {});
 
     loadDashboard().catch((err) => setErrorMessage(err.message));
+
+    return () => {
+      teardownVoiceCall();
+    };
+  }, [loadDashboard, teardownVoiceCall]);
+
+  useEffect(() => {
     const timer = setInterval(() => {
       loadDashboard().catch(() => {});
     }, 2500);
+    return () => clearInterval(timer);
+  }, [loadDashboard]);
 
-    return () => {
-      clearInterval(timer);
-      cleanupPatientCallMedia();
-    };
-  }, []);
-
+  // Keep live subtitle chunk capture synced with active call + dual consent state
   useEffect(() => {
-    if (!inCallVisitId) return;
-    const visit = (dashboard.callLogs || []).find((v) => String(v.id) === String(inCallVisitId));
-    const candidates = visit?.doctorIceCandidates || [];
-    const pc = pcRef.current;
-    if (!pc || !pc.remoteDescription || candidates.length <= appliedCandidateCountRef.current) {
+    if (!activeCall?.id || !callIsActive || !dualConsentActive) {
+      stopSubtitleRecorder();
       return;
     }
+    if (
+      callStreamRef.current &&
+      (!mediaRecorderRef.current || mediaRecorderRef.current.state === "inactive")
+    ) {
+      startStreamSubtitleRecorder(activeCall.id, callStreamRef.current);
+    }
+  }, [
+    activeCall?.id,
+    callIsActive,
+    dualConsentActive,
+    startStreamSubtitleRecorder,
+    stopSubtitleRecorder,
+  ]);
 
-    const fresh = candidates.slice(appliedCandidateCountRef.current);
-    appliedCandidateCountRef.current = candidates.length;
-    fresh.forEach((cand) => {
-      pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+  // Apply WebRTC offer & ICE candidates from doctor when call becomes active
+  useEffect(() => {
+    if (!activeCall?.callActive || !pcRef.current) return;
+    const offer = activeCall.webrtcOffer;
+    const offerKey = offer ? JSON.stringify(offer) : "";
+    if (offer && appliedOfferRef.current !== offerKey) {
+      appliedOfferRef.current = offerKey;
+      pcRef.current
+        .setRemoteDescription(new RTCSessionDescription(offer))
+        .then(() => pcRef.current.createAnswer())
+        .then((answer) => pcRef.current.setLocalDescription(answer).then(() => answer))
+        .then((answer) =>
+          apiRequest(`/patient-portal/visits/${activeCall.id}/answer`, {
+            method: "POST",
+            body: JSON.stringify({ answer }),
+          })
+        )
+        .catch(() => {});
+    }
+
+    const candidates = activeCall.doctorIceCandidates || [];
+    if (
+      pcRef.current.remoteDescription &&
+      candidates.length > appliedCandidateCountRef.current
+    ) {
+      const fresh = candidates.slice(appliedCandidateCountRef.current);
+      appliedCandidateCountRef.current = candidates.length;
+      fresh.forEach((cand) => {
+        pcRef.current.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      });
+    }
+  }, [activeCall]);
+
+  async function startImmediateTwoWayVoice(visitId) {
+    const localStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video: false,
     });
-  }, [dashboard.callLogs, inCallVisitId]);
+    callStreamRef.current = localStream;
+
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    pcRef.current = pc;
+    appliedOfferRef.current = "";
+    appliedCandidateCountRef.current = 0;
+
+    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+
+    pc.ontrack = (event) => {
+      if (remoteAudioRef.current && event.streams[0]) {
+        remoteAudioRef.current.srcObject = event.streams[0];
+        remoteAudioRef.current.play().catch(() => {});
+      }
+    };
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        apiRequest(`/patient-portal/visits/${visitId}/call/ice`, {
+          method: "POST",
+          body: JSON.stringify({ candidate: event.candidate }),
+        }).catch(() => {});
+      }
+    };
+
+    if (activeCall?.webrtcOffer) {
+      appliedOfferRef.current = JSON.stringify(activeCall.webrtcOffer);
+      await pc.setRemoteDescription(
+        new RTCSessionDescription(activeCall.webrtcOffer)
+      );
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await apiRequest(`/patient-portal/visits/${visitId}/answer`, {
+        method: "POST",
+        body: JSON.stringify({ answer }),
+      });
+    } else {
+      await apiRequest(`/patient-portal/visits/${visitId}/call/toggle`, {
+        method: "POST",
+        body: JSON.stringify({ active: true }),
+      });
+    }
+
+    setInVoiceCall(true);
+    if (dualConsentActive) {
+      startStreamSubtitleRecorder(visitId, localStream);
+    }
+  }
+
+  // Single merged Call / Cut Call button
+  async function handleToggleCall() {
+    if (!activeCall?.id || busyAction) return;
+    setErrorMessage("");
+    setBusyAction("call");
+
+    const currentlyConnected = Boolean(activeCall.callActive || inVoiceCall);
+
+    try {
+      if (!currentlyConnected) {
+        await startImmediateTwoWayVoice(activeCall.id);
+        await loadDashboard();
+        setStatusMessage("Call connected immediately. Two-way voice audio is live.");
+      } else {
+        teardownVoiceCall();
+        await apiRequest(`/patient-portal/visits/${activeCall.id}/hangup`, {
+          method: "POST",
+        });
+        await loadDashboard();
+        setStatusMessage("Call cut for both Patient and Doctor portals.");
+      }
+    } catch (err) {
+      if (!currentlyConnected) {
+        teardownVoiceCall();
+      }
+      setErrorMessage(err.message || "Failed to update call state");
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  // Merged Consent / Revoke / Re-Consent toggle independent of call connection
+  async function handleToggleConsent() {
+    if (!activeCall?.id || busyAction) return;
+    setErrorMessage("");
+    setBusyAction("consent");
+
+    const shouldGrant = patientConsentState !== "GRANTED";
+    const endpoint = shouldGrant ? "consent/grant" : "consent/revoke";
+
+    try {
+      await apiRequest(
+        `/patient-portal/visits/${activeCall.id}/${endpoint}`,
+        { method: "POST" }
+      );
+      if (!shouldGrant) {
+        stopSubtitleRecorder();
+        setStatusMessage(
+          "Consent revoked. Voice call stays connected while transcript & SOAP storage is off (zero storage)."
+        );
+      } else {
+        setStatusMessage(
+          "Patient consent granted/re-enabled. Recording & subtitles run when both sides have consented."
+        );
+      }
+      await loadDashboard();
+    } catch (err) {
+      setErrorMessage(err.message || "Failed to update consent");
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleWithdrawVisit() {
+    if (!activeCall?.id || busyAction) return;
+    setErrorMessage("");
+    setBusyAction("withdraw");
+    try {
+      teardownVoiceCall();
+      await apiRequest(`/patient-portal/visits/${activeCall.id}/consent/withdraw`, {
+        method: "POST",
+      });
+      setSelectedCallId("");
+      setStatusMessage("Consent withdrawn and visit data purged.");
+      await loadDashboard();
+    } catch (err) {
+      setErrorMessage(err.message || "Failed to withdraw consent");
+    } finally {
+      setBusyAction("");
+    }
+  }
 
   async function handleSaveAvailability(e) {
     e.preventDefault();
     setErrorMessage("");
     try {
-      await apiRequest("/patient-portal/availability", {
+      const res = await apiRequest("/patient-portal/availability", {
         method: "POST",
         body: JSON.stringify({ availabilityStatus, availabilityNote }),
       });
-      setStatusMessage("Availability status updated.");
-      await loadDashboard();
+      if (res.patient) setPatient(res.patient);
+      setStatusMessage("Availability updated.");
     } catch (err) {
-      setErrorMessage(err.message);
+      setErrorMessage(err.message || "Failed to save availability");
     }
   }
 
-  async function handleAnswerCall(callItem) {
-    setErrorMessage("");
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      localStreamRef.current = stream;
-
-      const pc = new RTCPeerConnection(RTC_CONFIG);
-      pcRef.current = pc;
-      appliedCandidateCountRef.current = 0;
-
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
-      pc.ontrack = (event) => {
-        if (remoteAudioRef.current && event.streams[0]) {
-          remoteAudioRef.current.srcObject = event.streams[0];
-        }
-      };
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          apiRequest(`/patient-portal/visits/${callItem.id}/call/ice`, {
-            method: "POST",
-            body: JSON.stringify({ candidate: event.candidate }),
-          }).catch(() => {});
-        }
-      };
-
-      let answer = null;
-      if (callItem.webrtcOffer) {
-        await pc.setRemoteDescription(new RTCSessionDescription(callItem.webrtcOffer));
-        answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-      }
-
-      await apiRequest(`/patient-portal/visits/${callItem.id}/answer`, {
-        method: "POST",
-        body: JSON.stringify({ answer }),
-      });
-
-      setInCallVisitId(callItem.id);
-      setStatusMessage("Connected to two-way Doctor call. Please grant or confirm recording/SOAP consent.");
-      await loadDashboard();
-    } catch (err) {
-      cleanupPatientCallMedia();
-      setErrorMessage(err.message || "Could not answer call");
-    }
-  }
-
-  async function handlePatientGrantConsent(visitId) {
-    setErrorMessage("");
-    try {
-      await apiRequest(`/patient-portal/visits/${visitId}/consent/grant`, {
-        method: "POST",
-      });
-      setStatusMessage("Patient recording/SOAP consent granted.");
-      await loadDashboard();
-    } catch (err) {
-      setErrorMessage(err.message);
-    }
-  }
-
-  async function handlePatientRevokeConsent(visitId) {
-    setErrorMessage("");
-    try {
-      await apiRequest(`/patient-portal/visits/${visitId}/consent/revoke`, {
-        method: "POST",
-      });
-      setStatusMessage(
-        "Recording/SOAP consent revoked. Your voice call stays connected while unconsented/draft SOAP & subtitle data are purged."
-      );
-      await loadDashboard();
-    } catch (err) {
-      setErrorMessage(err.message);
-    }
-  }
-
-  async function sendPatientChunk(visitId, blob) {
-    if (!blob || blob.size === 0) return;
-    const formData = new FormData();
-    formData.append("audio", blob, "patient-chunk.webm");
-    formData.append("languageCode", "unknown");
-    formData.append("targetLanguage", targetLanguage);
-    formData.append("mode", subtitleMode);
-    formData.append("timestampMs", String(Date.now()));
-
-    const res = await apiRequest(`/patient-portal/visits/${visitId}/subtitle-chunk`, {
-      method: "POST",
-      body: formData,
-    });
-    if (res.stored === false) {
-      setStatusMessage("Consent inactive: speech processed in RAM only and not stored.");
-      return;
-    }
-    await loadDashboard();
-  }
-
-  async function handleTogglePatientMic(visitId) {
-    setErrorMessage("");
-    if (isSpeaking) {
-      stopPatientSpeechCapture();
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      speechStreamRef.current = stream;
-      const recorder = new MediaRecorder(stream);
-      speechRecorderRef.current = recorder;
-
-      recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          sendPatientChunk(visitId, event.data).catch((err) => setErrorMessage(err.message));
-        }
-      };
-
-      recorder.start(3500);
-      setIsSpeaking(true);
-      setStatusMessage("Patient live subtitle capture active with automatic language identification.");
-    } catch (err) {
-      setErrorMessage(err.message || "Microphone access denied");
-    }
-  }
-
-  async function handleHangup(visitId) {
-    cleanupPatientCallMedia();
-    await apiRequest(`/patient-portal/visits/${visitId}/hangup`, { method: "POST" });
-    await loadDashboard();
-    setStatusMessage("Call ended across both portals.");
-  }
-
-  async function handleWithdrawConsent(visitId) {
-    setErrorMessage("");
-    try {
-      await apiRequest(`/patient-portal/visits/${visitId}/consent/withdraw`, {
-        method: "POST",
-      });
-      if (String(inCallVisitId) === String(visitId)) {
-        cleanupPatientCallMedia();
-      }
-      setStatusMessage("Consent withdrawn; consultation data purged.");
-      await loadDashboard();
-    } catch (err) {
-      setErrorMessage(err.message);
-    }
+  function getTurnRoleLabel(sub) {
+    const raw = String(sub?.speaker || sub?.role || sub?.label || "").toLowerCase();
+    return raw === "doctor" ? "Doctor:" : "Patient:";
   }
 
   function renderSubtitleLine(sub) {
     if (subtitleMode === "english") {
-      return sub.englishText || sub.originalText;
+      return sub.englishText || sub.translatedEnglish || sub.originalText || sub.text || "";
     }
     if (subtitleMode === "target_lang") {
-      return sub.translatedText || sub.originalText;
+      return sub.translatedText || sub.originalText || sub.text || "";
     }
-    if (sub.translatedText && sub.translatedText !== sub.originalText) {
-      return `${sub.originalText}  —  ${sub.translatedText}`;
+    const primary = sub.originalText || sub.text || "";
+    const secondary = sub.translatedText || sub.translatedEnglish || "";
+    if (secondary && secondary !== primary) {
+      return `${primary}  —  ${secondary}`;
     }
-    return sub.originalText;
+    return primary;
   }
 
-  const incomingCall = (dashboard.callLogs || []).find(
-    (c) => c.callActive && c.status === "CALL_RINGING" && c.webrtcOffer
-  );
+  const visibleSubtitles = dualConsentActive ? activeCall?.subtitles || [] : [];
 
   return (
-    <div className="patient-layout">
+    <div className="workspace-grid">
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
-      {statusMessage && <div className="alert-info">{statusMessage}</div>}
-      {errorMessage && <div className="alert-error">{errorMessage}</div>}
-
-      {incomingCall && (
-        <div className="card incoming-call-banner">
-          <div>
-            <strong>Incoming Call from {incomingCall.doctorName}</strong>
-            <div className="muted">
-              {incomingCall.doctorSpecialty} · {incomingCall.visitType}
-            </div>
-          </div>
-          <div className="inline-controls">
-            <button
-              type="button"
-              className="btn btn-success"
-              onClick={() => handleAnswerCall(incomingCall)}
-            >
-              <PhoneIncoming size={16} />
-              Answer Voice Call
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() =>
-                apiRequest(`/patient-portal/visits/${incomingCall.id}/decline`, {
-                  method: "POST",
-                }).then(() => {
-                  cleanupPatientCallMedia();
-                  return loadDashboard();
-                })
-              }
-            >
-              <PhoneOff size={16} />
-              Decline
-            </button>
-          </div>
-        </div>
-      )}
-
-      <div className="card">
-        <div className="card-head-row">
-          <h3>
-            <Languages size={18} /> Subtitle Translation & Display Mode (Autonomous Speech ID)
-          </h3>
-          <div className="inline-controls">
-            <select
-              aria-label="Patient subtitle translation target"
-              value={targetLanguage}
-              onChange={(e) => setTargetLanguage(e.target.value)}
-            >
-              {languages.map((lang) => (
-                <option key={lang.code} value={lang.code}>
-                  Translate to: {lang.label} ({lang.code})
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Patient subtitle display mode"
-              value={subtitleMode}
-              onChange={(e) => setSubtitleMode(e.target.value)}
-            >
-              <option value="codemix">Original + Translated</option>
-              <option value="target_lang">Selected Target Language</option>
-              <option value="english">English</option>
-            </select>
-          </div>
-        </div>
-      </div>
-
-      <div className="patient-grid">
+      <aside className="sidebar-panel">
         <div className="card">
-          <h2>Availability Status</h2>
+          <h2>
+            <UserCheck size={18} /> Patient Status
+          </h2>
+          <p className="muted">
+            {patient?.name || "Patient"} ({patient?.patientCode || "PT"})
+          </p>
+
           <form onSubmit={handleSaveAvailability} className="stack-form">
             <label className="field-label">
-              <span>Status</span>
+              <span>Availability</span>
               <select
                 value={availabilityStatus}
                 onChange={(e) => setAvailabilityStatus(e.target.value)}
               >
-                <option value="AVAILABLE_NOW">AVAILABLE_NOW</option>
-                <option value="BUSY">BUSY</option>
-                <option value="REQUEST_CALLBACK">REQUEST_CALLBACK</option>
+                <option value="AVAILABLE_NOW">Available Now</option>
+                <option value="BUSY">Busy</option>
+                <option value="REQUEST_CALLBACK">Request Callback</option>
               </select>
             </label>
 
             <label className="field-label">
-              <span>Note for Doctor</span>
+              <span>Note</span>
               <input
                 type="text"
                 value={availabilityNote}
                 onChange={(e) => setAvailabilityNote(e.target.value)}
-                placeholder="Optional note"
+                placeholder="Optional availability note"
               />
             </label>
 
-            <button type="submit" className="btn btn-primary">
+            <button type="submit" className="btn btn-primary full-width">
               Save Availability
             </button>
           </form>
         </div>
 
         <div className="card">
-          <h2>
-            <Calendar size={18} /> Follow-up Appointments
-          </h2>
-          {(dashboard.appointments || []).length === 0 ? (
-            <p className="muted">No scheduled follow-up notes yet.</p>
-          ) : (
-            <div className="stack-list">
-              {dashboard.appointments.map((apt) => (
-                <div key={apt.id} className="info-tile">
-                  <strong>{apt.appointmentDetails}</strong>
-                  <div className="muted">
-                    {apt.doctorName} · {apt.visitType}
-                  </div>
+          <h2>Consultation Calls</h2>
+          <div className="visit-list">
+            {callLogs.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                className={`visit-item ${
+                  String(activeCall?.id) === String(c.id) ? "selected" : ""
+                }`}
+                onClick={() => setSelectedCallId(String(c.id))}
+              >
+                <div className="visit-item-top">
+                  <strong>{c.doctorName}</strong>
+                  <span className={`badge badge-${String(c.status || "").toLowerCase()}`}>
+                    {c.callActive ? "IN CALL" : c.status}
+                  </span>
                 </div>
+                <div className="visit-item-sub">
+                  {c.visitType} · Consent: {c.consentStatus}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="card">
+          <h2>
+            <Calendar size={18} /> Follow-Up Appointments
+          </h2>
+          {appointments.length === 0 ? (
+            <p className="muted">No follow-up appointments recorded yet.</p>
+          ) : (
+            <ul className="stack-list">
+              {appointments.map((apt) => (
+                <li key={apt.id} className="info-tile">
+                  <strong>{apt.doctorName}</strong> ({apt.visitType})
+                  <div>{apt.appointmentDetails}</div>
+                </li>
               ))}
-            </div>
+            </ul>
           )}
         </div>
-      </div>
+      </aside>
 
-      <div className="card">
-        <h2>Consultations, Dual Consent, Live Subtitles & Approved Summaries</h2>
-        <div className="stack-list">
-          {(dashboard.callLogs || []).map((item) => {
-            const dualActive =
-              item.consentStatus === "GRANTED" &&
-              item.doctorConsent === "GRANTED" &&
-              item.patientConsent === "GRANTED";
-            const activeOnThisCall = Boolean(
-              item.callActive || String(inCallVisitId) === String(item.id)
-            );
+      <section className="main-panel">
+        {statusMessage && <div className="alert-info">{statusMessage}</div>}
+        {errorMessage && <div className="alert-error">{errorMessage}</div>}
 
-            return (
-              <div key={item.id} className="visit-card">
-                <div className="visit-header">
-                  <div>
-                    <strong>
-                      {item.visitType} — {item.doctorName}
-                    </strong>
-                    <div className="muted">
-                      Call/Visit: {item.status} · Doctor Consent: {item.doctorConsent} · Patient
-                      Consent: {item.patientConsent} · Dual Consent: {item.consentStatus}
-                    </div>
-                  </div>
-                  <div className="inline-controls">
-                    {activeOnThisCall && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => handleHangup(item.id)}
-                      >
-                        <PhoneOff size={14} />
-                        End Call
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      className="btn btn-success btn-sm"
-                      onClick={() => handlePatientGrantConsent(item.id)}
-                    >
-                      <ShieldCheck size={14} />
-                      {item.patientConsent === "GRANTED"
-                        ? "Patient Consent Active"
-                        : item.patientConsent === "REVOKED"
-                        ? "Re-Consent for SOAP"
-                        : "Grant Recording Consent"}
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => handlePatientRevokeConsent(item.id)}
-                    >
-                      <ShieldOff size={14} />
-                      Revoke Consent (Keep Call)
-                    </button>
-
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${isSpeaking ? "btn-danger" : "btn-primary"}`}
-                      disabled={!dualActive}
-                      onClick={() => handleTogglePatientMic(item.id)}
-                    >
-                      {isSpeaking ? <Square size={14} /> : <Mic size={14} />}
-                      {isSpeaking ? "Stop Speaking" : "Speak for Subtitles"}
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      onClick={() => handleWithdrawConsent(item.id)}
-                    >
-                      <Trash2 size={14} />
-                      Withdraw & Purge
-                    </button>
-                  </div>
+        {!activeCall ? (
+          <div className="card empty-state">
+            <h3>No consultation selected</h3>
+            <p>Your consultation calls and live subtitles will appear here.</p>
+          </div>
+        ) : (
+          <>
+            <div className="card">
+              <div className="visit-header">
+                <div>
+                  <h2>
+                    {activeCall.doctorName} ({activeCall.doctorSpecialty})
+                  </h2>
+                  <p className="muted">
+                    {activeCall.visitType} · Autonomous Per-Turn Language Detection
+                  </p>
                 </div>
 
-                {(item.subtitles || []).length > 0 && (
-                  <div className="subtitle-feed">
-                    {(item.subtitles || []).map((sub, idx) => (
-                      <div key={idx} className="subtitle-row">
-                        <div className="subtitle-meta">
-                          <strong>{sub.speaker}</strong>
-                          <span>Auto-Detected: {sub.detectedLanguage || "unknown"}</span>
-                        </div>
-                        <div className="subtitle-original">{renderSubtitleLine(sub)}</div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="summary-box">
-                  <div className="summary-label">
-                    {item.isSummaryApproved ? (
-                      <>
-                        <CheckCircle size={15} /> Doctor-Approved Summary
-                      </>
-                    ) : (
-                      "Pending Doctor Approval"
-                    )}
-                  </div>
-                  <p>{item.summary}</p>
-                  {item.isSummaryApproved && item.dialogueSummary && (
-                    <div className="dialogue-summary-block">
-                      <div className="summary-label">
-                        <MessageSquareText size={14} /> Dialogue Summary (Doctor: / Patient:)
-                      </div>
-                      <pre className="dialogue-pre">{item.dialogueSummary}</pre>
-                    </div>
-                  )}
-                  {item.isSummaryApproved && item.nextAppointment && (
-                    <div className="muted">Next Appointment: {item.nextAppointment}</div>
-                  )}
+                <div className="status-group">
+                  <span className="badge">
+                    Call: {callIsActive ? "CONNECTED" : "DISCONNECTED"}
+                  </span>
+                  <span className="badge">Patient Consent: {patientConsentState}</span>
+                  <span className="badge">Doctor Consent: {doctorConsentState}</span>
+                  <span
+                    className={`badge ${
+                      dualConsentActive ? "badge-granted" : "badge-pending"
+                    }`}
+                  >
+                    SOAP Storage: {dualConsentActive ? "ACTIVE" : "ZERO STORAGE"}
+                  </span>
                 </div>
               </div>
-            );
-          })}
-        </div>
-      </div>
+
+              <div className="action-bar">
+                {/* Single merged Call / Cut Call button */}
+                <button
+                  type="button"
+                  className={`btn ${callIsActive ? "btn-danger" : "btn-secondary"}`}
+                  onClick={handleToggleCall}
+                  disabled={busyAction === "call"}
+                >
+                  {callIsActive ? <PhoneOff size={15} /> : <PhoneCall size={15} />}
+                  {busyAction === "call"
+                    ? callIsActive
+                      ? "Cutting Call..."
+                      : "Connecting..."
+                    : callIsActive
+                    ? "Cut Call"
+                    : "Call"}
+                </button>
+
+                {/* Merged Consent / Revoke / Re-Consent toggle independent of call connection */}
+                <button
+                  type="button"
+                  className={`btn ${
+                    patientConsentState === "GRANTED" ? "btn-ghost" : "btn-success"
+                  }`}
+                  onClick={handleToggleConsent}
+                  disabled={busyAction === "consent"}
+                >
+                  {patientConsentState === "GRANTED" ? (
+                    <ShieldOff size={15} />
+                  ) : (
+                    <ShieldCheck size={15} />
+                  )}
+                  {busyAction === "consent"
+                    ? "Updating Consent..."
+                    : patientConsentState === "GRANTED"
+                    ? "Revoke Consent"
+                    : patientConsentState === "REVOKED"
+                    ? "Re-Consent"
+                    : "Grant Consent"}
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={handleWithdrawVisit}
+                  disabled={busyAction === "withdraw"}
+                >
+                  <Trash2 size={15} />
+                  Withdraw & Purge
+                </button>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-head-row">
+                <h3>
+                  <Languages size={18} /> Live Bidirectional Subtitles (Doctor & Patient)
+                </h3>
+                <div className="inline-controls">
+                  <select
+                    aria-label="Target subtitle translation language"
+                    value={targetLanguage}
+                    onChange={(e) => setTargetLanguage(e.target.value)}
+                  >
+                    {languages.map((lang) => (
+                      <option key={lang.code} value={lang.code}>
+                        Translate to: {lang.label} ({lang.code})
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Subtitle display mode"
+                    value={subtitleMode}
+                    onChange={(e) => setSubtitleMode(e.target.value)}
+                  >
+                    <option value="codemix">Original + Translated</option>
+                    <option value="english">English Normalized</option>
+                    <option value="target_lang">Selected Target Language</option>
+                  </select>
+                </div>
+              </div>
+
+              {(activeCall.detectedLanguages || []).length > 0 && dualConsentActive && (
+                <div className="lang-tags">
+                  {(activeCall.detectedLanguages || []).map((code) => (
+                    <span key={code} className="badge">
+                      Detected: {code}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="subtitle-feed">
+                {!dualConsentActive || visibleSubtitles.length === 0 ? (
+                  <div className="muted">
+                    {!dualConsentActive
+                      ? "Consent is off: zero transcript or SOAP data is collected or stored while consent is pending or revoked."
+                      : "No active subtitles yet. Spoken turns appear labeled as Doctor: or Patient:."}
+                  </div>
+                ) : (
+                  visibleSubtitles.map((sub, idx) => {
+                    const roleLabel = getTurnRoleLabel(sub);
+                    return (
+                      <div key={idx} className="subtitle-row">
+                        <div className="subtitle-meta">
+                          <strong>{roleLabel}</strong>
+                          <span>
+                            Auto-Lang: {sub.detectedLanguage || "unknown"} →{" "}
+                            {sub.targetLanguage || targetLanguage}
+                          </span>
+                        </div>
+                        <div className="subtitle-original">
+                          <strong>{roleLabel}</strong> {renderSubtitleLine(sub)}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div className="card">
+              <h3>
+                <FileCheck2 size={18} /> Approved Visit Summary
+              </h3>
+              <p>{activeCall.summary}</p>
+              {activeCall.isSummaryApproved && activeCall.dialogueSummary && (
+                <pre className="info-tile" style={{ whiteSpace: "pre-wrap" }}>
+                  {activeCall.dialogueSummary}
+                </pre>
+              )}
+              {activeCall.nextAppointment && (
+                <p className="muted">
+                  <strong>Next Appointment:</strong> {activeCall.nextAppointment}
+                </p>
+              )}
+            </div>
+          </>
+        )}
+      </section>
     </div>
   );
 }

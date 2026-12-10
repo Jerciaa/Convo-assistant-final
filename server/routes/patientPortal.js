@@ -37,12 +37,12 @@ function syncPatientConsentState(visit) {
   } else if (anyRevoked) {
     visit.consentStatus = "REVOKED";
     if (visit.status === "READY_TO_RECORD" || visit.status === "DRAFT_READY") {
-      visit.status = "CONSENT_REQUIRED";
+      visit.status = visit.callActive ? "IN_CALL" : "CONSENT_REQUIRED";
     }
   } else {
     visit.consentStatus = "PENDING";
     if (visit.status === "READY_TO_RECORD") {
-      visit.status = "CONSENT_REQUIRED";
+      visit.status = visit.callActive ? "IN_CALL" : "CONSENT_REQUIRED";
     }
   }
 }
@@ -110,7 +110,7 @@ async function finalizePatientCallEnd(visit, patientName) {
       patientId: visit.patientId?._id || visit.patientId || null,
       patientName: patientName || visit.patientId?.name || "",
       actorRole: "patient",
-      details: "Generated role-labeled Doctor:/Patient: dialogue summary automatically on call end.",
+      details: "Generated role-labeled Doctor:/Patient: dialogue summary automatically on call cut.",
     });
   }
 
@@ -120,7 +120,12 @@ async function finalizePatientCallEnd(visit, patientName) {
 router.use(authenticate, authorizeRoles("patient"));
 
 router.get("/languages", (_req, res) => {
-  return res.json({ languages: aiService.getSupportedLanguages() });
+  return res.json({
+    autonomousDetection: true,
+    languageCode: "unknown",
+    mode: "codemix",
+    languages: aiService.getSupportedLanguages(),
+  });
 });
 
 router.get("/dashboard", async (req, res) => {
@@ -137,6 +142,7 @@ router.get("/dashboard", async (req, res) => {
         v.status === "APPROVED"
           ? v.dialogueSummary || aiService.formatDialogues(v.dialogues || [])
           : "";
+      const activeSubtitles = isDualConsentActive(v) ? v.subtitles || [] : [];
       return {
         id: v._id,
         visitType: v.visitType,
@@ -150,8 +156,8 @@ router.get("/dashboard", async (req, res) => {
         doctorSpecialty: v.doctorId?.specialty || "General Medicine",
         webrtcOffer: v.webrtcOffer || null,
         doctorIceCandidates: v.doctorIceCandidates || [],
-        subtitles: v.subtitles || [],
-        dialogues: v.dialogues || [],
+        subtitles: activeSubtitles,
+        dialogues: isDualConsentActive(v) ? v.dialogues || [] : [],
         dialogueSummary: approvedDialogue,
         detectedLanguages: v.detectedLanguages || [],
         isSummaryApproved: v.status === "APPROVED",
@@ -214,12 +220,52 @@ router.post("/visits/:id/answer", async (req, res) => {
       visit.webrtcAnswer = req.body.answer;
     }
     visit.callActive = true;
-    visit.status = "IN_CALL";
+    if (!visit.callStartedAt) {
+      visit.callStartedAt = new Date();
+    }
+    visit.callEndedAt = null;
+    if (!["APPROVED", "REJECTED"].includes(visit.status)) {
+      visit.status = "IN_CALL";
+    }
     await visit.save();
 
     return res.json({ ok: true, visit });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Failed to answer call" });
+  }
+});
+
+// Unified call toggle for patient: connects immediately or cuts call on both portals simultaneously
+router.post("/visits/:id/call/toggle", async (req, res) => {
+  try {
+    const visit = await Visit.findOne({ _id: req.params.id, patientId: req.auth.sub }).populate(
+      "patientId"
+    );
+    if (!visit) return res.status(404).json({ error: "Visit not found" });
+
+    const wantActive =
+      typeof req.body?.active === "boolean" ? req.body.active : !visit.callActive;
+
+    if (wantActive) {
+      if (req.body?.answer) {
+        visit.webrtcAnswer = req.body.answer;
+      }
+      visit.callActive = true;
+      if (!visit.callStartedAt) {
+        visit.callStartedAt = new Date();
+      }
+      visit.callEndedAt = null;
+      if (!["APPROVED", "REJECTED"].includes(visit.status)) {
+        visit.status = "IN_CALL";
+      }
+      await visit.save();
+    } else {
+      await finalizePatientCallEnd(visit, visit.patientId?.name || "");
+    }
+
+    return res.json({ ok: true, visit });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || "Failed to toggle call" });
   }
 });
 
@@ -242,7 +288,7 @@ router.post("/visits/:id/consent/grant", async (req, res) => {
       actorRole: "patient",
       details:
         visit.consentStatus === "GRANTED"
-          ? "Patient granted/re-consented; dual consent active for in-memory transcription and SOAP notes."
+          ? "Patient granted/re-consented; dual consent active for transcription and SOAP notes."
           : "Patient granted/re-consented; awaiting doctor consent before storing transcription or SOAP data.",
     });
 
@@ -271,7 +317,7 @@ router.post("/visits/:id/consent/revoke", async (req, res) => {
       patientName: visit.patientId?.name || req.auth.name || "",
       actorRole: "patient",
       details:
-        "Patient revoked recording/SOAP consent mid-call; voice call remains active while unapproved SOAP and transcript buffers are purged.",
+        "Patient revoked consent; voice call state untouched while unapproved SOAP and transcript buffers are purged (zero storage).",
     });
 
     return res.json({ ok: true, visit });
@@ -334,17 +380,22 @@ router.post("/visits/:id/subtitle-chunk", upload.single("audio"), async (req, re
       return res.status(400).json({ error: "Audio chunk is required" });
     }
 
+    // Strict zero storage of transcript/SOAP data when consent is not active
     if (!isDualConsentActive(visit)) {
+      purgeUnconsentedData(visit);
       return res.status(200).json({
         stored: false,
         reason: "CONSENT_INACTIVE",
         subtitle: null,
-        subtitles: visit.subtitles || [],
-        dialogues: visit.dialogues || [],
-        dialogueSummary: visit.dialogueSummary || "",
-        detectedLanguages: visit.detectedLanguages || [],
+        subtitles: [],
+        dialogues: [],
+        dialogueSummary: "",
+        detectedLanguages: [],
       });
     }
+
+    const timestampMs = Number(req.body?.timestampMs || 0);
+    const targetLanguage = req.body?.targetLanguage || "en-IN";
 
     const chunkOut = await aiService.transcribeAudioChunk({
       buffer: audioBuffer,
@@ -354,16 +405,31 @@ router.post("/visits/:id/subtitle-chunk", upload.single("audio"), async (req, re
       portalRole: "patient",
       patient: visit.patientId || {},
       visitType: visit.visitType,
-      targetLanguage: req.body?.targetLanguage || "en-IN",
-      mode: req.body?.mode || "codemix",
-      timestampMs: Number(req.body?.timestampMs || 0),
+      languageCode: "unknown",
+      targetLanguage,
+      mode: "codemix",
+      timestampMs,
     });
 
     if (chunkOut.subtitle && chunkOut.subtitle.originalText) {
-      visit.subtitles.push(chunkOut.subtitle);
-      if (chunkOut.dialogueTurn) {
-        visit.dialogues.push(chunkOut.dialogueTurn);
-      }
+      const subtitleWithSpeaker = {
+        ...chunkOut.subtitle,
+        speaker: "Patient",
+        label: "Patient",
+      };
+      const dialogueWithSpeaker = chunkOut.dialogueTurn
+        ? { ...chunkOut.dialogueTurn, speaker: "Patient" }
+        : {
+            speaker: "Patient",
+            text: chunkOut.subtitle.englishText || chunkOut.subtitle.originalText,
+            originalText: chunkOut.subtitle.originalText,
+            language: chunkOut.detectedLanguage || "unknown",
+            timestampMs,
+          };
+
+      visit.subtitles.push(subtitleWithSpeaker);
+      visit.dialogues.push(dialogueWithSpeaker);
+
       if (
         chunkOut.detectedLanguage &&
         chunkOut.detectedLanguage !== "unknown" &&
@@ -372,6 +438,7 @@ router.post("/visits/:id/subtitle-chunk", upload.single("audio"), async (req, re
       ) {
         visit.detectedLanguages.push(chunkOut.detectedLanguage);
       }
+
       visit.transcript = aiService.subtitlePlugin.formatTranscriptFromSubtitles(visit.subtitles);
       visit.dialogueSummary = aiService.formatDialogues(visit.dialogues);
       visit.englishTranscript = visit.dialogueSummary || visit.transcript;
@@ -380,7 +447,7 @@ router.post("/visits/:id/subtitle-chunk", upload.single("audio"), async (req, re
 
     return res.json({
       stored: true,
-      subtitle: chunkOut.subtitle || null,
+      subtitle: visit.subtitles[visit.subtitles.length - 1] || null,
       subtitles: visit.subtitles,
       dialogues: visit.dialogues,
       dialogueSummary: visit.dialogueSummary,
