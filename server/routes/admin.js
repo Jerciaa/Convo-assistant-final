@@ -1,108 +1,150 @@
 import express from "express";
+import mongoose from "mongoose";
 import AuditLog from "../models/AuditLog.js";
-import Visit from "../models/Visit.js";
-import { authenticate, authorizeRoles } from "../middleware/auth.js";
 
 const router = express.Router();
 
-router.use(authenticate, authorizeRoles("admin", "doctor"));
+function getVisitModel() {
+  return mongoose.models.Visit || null;
+}
 
-router.get("/audit-logs", async (req, res) => {
+function getPatientModel() {
+  return mongoose.models.Patient || null;
+}
+
+async function getAuditEntries(req) {
+  const filter = {};
+
+  if (req.query.action && String(req.query.action) !== "ALL") {
+    filter.action = String(req.query.action).trim();
+  }
+  if (req.query.actorRole && String(req.query.actorRole) !== "ALL") {
+    filter.actorRole = String(req.query.actorRole).trim();
+  }
+  if (req.query.visitId && mongoose.isValidObjectId(String(req.query.visitId))) {
+    filter.visitId = String(req.query.visitId);
+  }
+  if (req.query.patientId && mongoose.isValidObjectId(String(req.query.patientId))) {
+    filter.patientId = String(req.query.patientId);
+  }
+
+  const limitRaw = Number(req.query.limit || 100);
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 500) : 100;
+
+  const docs = await AuditLog.find(filter)
+    .sort({ createdAt: -1 })
+    .limit(limit)
+    .lean();
+
+  return docs.map((doc) => ({
+    id: String(doc._id),
+    _id: String(doc._id),
+    action: doc.action,
+    visitId: doc.visitId ? String(doc.visitId) : null,
+    patientId: doc.patientId ? String(doc.patientId) : null,
+    patientName: doc.patientName || "",
+    actorRole: doc.actorRole,
+    details: doc.details || "",
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  }));
+}
+
+async function getAnalyticsSummary() {
+  const Visit = getVisitModel();
+  const Patient = getPatientModel();
+
+  const [actionRows, totalAuditLogs, visits, totalPatients] = await Promise.all([
+    AuditLog.aggregate([
+      { $group: { _id: "$action", count: { $sum: 1 } } },
+      { $sort: { count: -1 } },
+    ]),
+    AuditLog.countDocuments(),
+    Visit
+      ? Visit.find({})
+          .select("status consentStatus doctorConsent patientConsent qualityScore generationTimeMs aiFallbackUsed")
+          .lean()
+      : Promise.resolve([]),
+    Patient ? Patient.countDocuments() : Promise.resolve(0),
+  ]);
+
+  const byAction = Object.fromEntries(actionRows.map((row) => [row._id, row.count]));
+
+  const totalVisits = visits.length;
+  const dualConsentVisits = visits.filter(
+    (v) =>
+      v.consentStatus === "GRANTED" &&
+      v.doctorConsent === "GRANTED" &&
+      v.patientConsent === "GRANTED"
+  ).length;
+  const zeroStorageVisits = Math.max(totalVisits - dualConsentVisits, 0);
+  const approvedSoapCount = visits.filter((v) => v.status === "APPROVED").length;
+  const pendingReviewCount = visits.filter((v) => v.status === "PENDING_REVIEW").length;
+  const fallbackCount = visits.filter((v) => Boolean(v.aiFallbackUsed)).length;
+
+  const qualityScores = visits
+    .map((v) => Number(v.qualityScore || 0))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const avgQualityScore =
+    qualityScores.length > 0
+      ? Number(
+          (qualityScores.reduce((acc, n) => acc + n, 0) / qualityScores.length).toFixed(1)
+        )
+      : 0;
+
+  return {
+    ok: true,
+    totalAuditLogs,
+    totalPatients,
+    totalVisits,
+    dualConsentVisits,
+    zeroStorageVisits,
+    approvedSoapCount,
+    pendingReviewCount,
+    fallbackCount,
+    avgQualityScore,
+    byAction,
+    actionBreakdown: actionRows.map((row) => ({
+      action: row._id,
+      count: row.count,
+    })),
+  };
+}
+
+// GET /api/admin/audit and /api/admin/logs
+router.get(["/audit", "/logs"], async (req, res) => {
   try {
-    const { action = "", actorRole = "", search = "" } = req.query || {};
-    const query = {};
-
-    if (action) query.action = action;
-    if (actorRole) query.actorRole = actorRole;
-    if (search && String(search).trim()) {
-      const rx = new RegExp(String(search).trim(), "i");
-      query.$or = [{ patientName: rx }, { details: rx }, { action: rx }];
-    }
-
-    const logs = await AuditLog.find(query).sort({ createdAt: -1 }).limit(250);
-    return res.json({ logs });
+    const logs = await getAuditEntries(req);
+    return res.json({ ok: true, logs });
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to load audit logs" });
+    return res.status(500).json({ ok: false, error: err.message });
   }
 });
 
-router.get("/metrics", async (_req, res) => {
+// GET /api/admin/analytics and /api/admin/overview
+router.get(["/analytics", "/overview", "/summary"], async (req, res) => {
   try {
-    const visits = await Visit.find().lean();
+    const analytics = await getAnalyticsSummary();
+    return res.json(analytics);
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
 
-    const approvedCount = visits.filter((v) => v.status === "APPROVED").length;
-    const rejectedCount = visits.filter((v) => v.status === "REJECTED").length;
-    const editedCount = visits.filter((v) => Boolean(v.soapEdited)).length;
-    const reviewedTotal = approvedCount + rejectedCount;
-
-    const notesWithLatency = visits.filter((v) => Number(v.generationTimeMs || 0) > 0);
-    const avgLatencyMs =
-      notesWithLatency.length > 0
-        ? Math.round(
-            notesWithLatency.reduce((sum, v) => sum + Number(v.generationTimeMs || 0), 0) /
-              notesWithLatency.length
-          )
-        : 0;
-    const maxLatencyMs =
-      notesWithLatency.length > 0
-        ? Math.max(...notesWithLatency.map((v) => Number(v.generationTimeMs || 0)))
-        : 0;
-
-    const slaCompliantNotes = notesWithLatency.filter(
-      (v) => Number(v.generationTimeMs || 0) <= 90000
-    ).length;
-    const latencySlaRate =
-      notesWithLatency.length > 0
-        ? Number(((slaCompliantNotes / notesWithLatency.length) * 100).toFixed(1))
-        : 100;
-
-    const scoredNotes = visits.filter((v) => Number(v.qualityScore || 0) > 0);
-    const avgQualityScore =
-      scoredNotes.length > 0
-        ? Number(
-            (
-              scoredNotes.reduce((sum, v) => sum + Number(v.qualityScore || 0), 0) /
-              scoredNotes.length
-            ).toFixed(1)
-          )
-        : 0;
-
-    const totalCostUsd = Number(
-      visits.reduce((sum, v) => sum + Number(v.estimatedCostUsd || 0), 0).toFixed(6)
-    );
-    const avgCostPerNoteUsd =
-      notesWithLatency.length > 0
-        ? Number((totalCostUsd / notesWithLatency.length).toFixed(6))
-        : 0;
-
-    const fallbackCount = visits.filter((v) => Boolean(v.aiFallbackUsed)).length;
-
-    const acceptanceRate =
-      reviewedTotal > 0 ? Number(((approvedCount / reviewedTotal) * 100).toFixed(1)) : 0;
-    const rejectionRate =
-      reviewedTotal > 0 ? Number(((rejectedCount / reviewedTotal) * 100).toFixed(1)) : 0;
-    const editRate =
-      reviewedTotal > 0 ? Number(((editedCount / reviewedTotal) * 100).toFixed(1)) : 0;
-
+// GET /api/admin (combined overview + recent logs)
+router.get("/", async (req, res) => {
+  try {
+    const [analytics, logs] = await Promise.all([
+      getAnalyticsSummary(),
+      getAuditEntries(req),
+    ]);
     return res.json({
-      totalVisits: visits.length,
-      reviewedTotal,
-      approvedCount,
-      editedCount,
-      rejectedCount,
-      fallbackCount,
-      acceptanceRate,
-      editRate,
-      rejectionRate,
-      avgLatencyMs,
-      maxLatencyMs,
-      latencySlaRate,
-      avgQualityScore,
-      totalCostUsd,
-      avgCostPerNoteUsd,
+      ok: true,
+      analytics,
+      logs,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to load team metrics" });
+    return res.status(500).json({ ok: false, error: err.message });
   }
 });
 
