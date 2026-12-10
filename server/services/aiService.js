@@ -11,16 +11,35 @@ export const SUPPORTED_LANGUAGES = [
   { code: "mr-IN", label: "Marathi" },
   { code: "gu-IN", label: "Gujarati" },
   { code: "pa-IN", label: "Punjabi" },
+  { code: "or-IN", label: "Odia" },
+  { code: "as-IN", label: "Assamese" },
+  { code: "ur-IN", label: "Urdu" },
+  { code: "sa-IN", label: "Sanskrit" },
+  { code: "kok-IN", label: "Konkani" },
+  { code: "mai-IN", label: "Maithili" },
+  { code: "ne-IN", label: "Nepali" },
+  { code: "ks-IN", label: "Kashmiri" },
+  { code: "sd-IN", label: "Sindhi" },
+  { code: "doi-IN", label: "Dogri" },
+  { code: "mni-IN", label: "Manipuri" },
+  { code: "brx-IN", label: "Bodo" },
+  { code: "sat-IN", label: "Santali" },
 ];
 
 export const LATENCY_SLA_MS = 90000;
+
+export function normalizeSpeakerRole(speaker = "", portalRole = "") {
+  const raw = String(speaker || portalRole || "").trim().toLowerCase();
+  if (raw === "patient") return "Patient";
+  return "Doctor";
+}
 
 export class SubtitleStreamPlugin {
   formatTranscriptFromSubtitles(subtitles = []) {
     return (subtitles || [])
       .map((s) => {
-        const speaker = s.speaker === "Patient" ? "Patient" : "Doctor";
-        const text = s.englishText || s.originalText || "";
+        const speaker = normalizeSpeakerRole(s?.speaker, s?.role);
+        const text = (s?.englishText || s?.originalText || s?.translatedText || "").trim();
         return text ? `${speaker}: ${text}` : "";
       })
       .filter(Boolean)
@@ -39,11 +58,13 @@ export class AiService {
 
   formatDialogues(dialogues = []) {
     return (dialogues || [])
-      .filter((d) => d && (d.englishText || d.originalText))
+      .filter((d) => d && (d.englishText || d.originalText || d.translatedText))
       .map((d) => {
-        const role = d.role === "Patient" || d.sourcePortal === "patient" ? "Patient" : "Doctor";
-        const line = (d.englishText || d.originalText || "").trim();
-        return `${role}: ${line}`;
+        const role = normalizeSpeakerRole(d.role || d.speaker, d.sourcePortal);
+        const line = (d.englishText || d.originalText || d.translatedText || "").trim();
+        return line.startsWith("Doctor:") || line.startsWith("Patient:")
+          ? line
+          : `${role}: ${line}`;
       })
       .join("\n");
   }
@@ -133,8 +154,8 @@ export class AiService {
     return flags;
   }
 
-  async callSarvamStt({ buffer, mimeType, filename }) {
-    const apiKey = process.env.SARVAM_API_KEY;
+  async callSarvamStt({ buffer, mimeType, filename, mode = "codemix" }) {
+    const apiKey = String(process.env.SARVAM_API_KEY || "").trim();
     if (!apiKey) {
       throw new Error("SARVAM_API_KEY is not configured");
     }
@@ -144,6 +165,7 @@ export class AiService {
     formData.append("file", blob, filename || "audio.webm");
     formData.append("model", "saaras:v4");
     formData.append("language_code", "unknown");
+    formData.append("mode", mode || "codemix");
 
     const response = await fetch("https://api.sarvam.ai/speech-to-text", {
       method: "POST",
@@ -159,17 +181,38 @@ export class AiService {
     }
 
     const data = await response.json();
+    const rawLang = String(
+      data.language_code ?? data.detected_language ?? data.language ?? "unknown"
+    ).trim();
+
     return {
-      transcript: String(data.transcript || "").trim(),
-      detectedLanguage: String(data.language_code || "unknown").trim() || "unknown",
+      transcript: String(data.transcript ?? data.text ?? "").trim(),
+      detectedLanguage: rawLang || "unknown",
       languageProbability: Number(data.language_probability || 0),
     };
   }
 
-  async translateText({ text, targetLanguage = "en-IN" }) {
+  async translateText({
+    text,
+    sourceLanguage = "auto",
+    targetLanguage = "en-IN",
+  }) {
     const clean = (text || "").trim();
     if (!clean) return "";
-    if (targetLanguage === "en-IN" || !process.env.SARVAM_API_KEY) {
+
+    const resolvedTarget = String(targetLanguage || "en-IN").trim() || "en-IN";
+    const resolvedSource = String(sourceLanguage || "auto").trim() || "auto";
+    const apiSource = resolvedSource === "unknown" ? "auto" : resolvedSource;
+
+    if (
+      apiSource !== "auto" &&
+      apiSource.toLowerCase() === resolvedTarget.toLowerCase()
+    ) {
+      return clean;
+    }
+
+    const apiKey = String(process.env.SARVAM_API_KEY || "").trim();
+    if (!apiKey) {
       return clean;
     }
 
@@ -178,22 +221,40 @@ export class AiService {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "api-subscription-key": process.env.SARVAM_API_KEY,
+          "api-subscription-key": apiKey,
         },
         body: JSON.stringify({
-          input: clean,
-          source_language_code: "auto",
-          target_language_code: targetLanguage,
+          input: clean.slice(0, 1950),
+          source_language_code: apiSource,
+          target_language_code: resolvedTarget,
           model: "mayura:v1",
           mode: "codemix",
         }),
       });
       if (!res.ok) return clean;
       const json = await res.json();
-      return String(json.translated_text || clean).trim() || clean;
+      return (
+        String(
+          json.translated_text ?? json.translation ?? json.output ?? clean
+        ).trim() || clean
+      );
     } catch {
       return clean;
     }
+  }
+
+  async normalizeToEnglish({ text = "", detectedLanguage = "unknown" }) {
+    const clean = (text || "").trim();
+    if (!clean) return "";
+    const lang = String(detectedLanguage || "unknown").trim().toLowerCase();
+    if (lang === "en-in" || lang === "en" || lang.startsWith("en-")) {
+      return clean;
+    }
+    return this.translateText({
+      text: clean,
+      sourceLanguage: detectedLanguage === "unknown" ? "auto" : detectedLanguage,
+      targetLanguage: "en-IN",
+    });
   }
 
   async transcribeAudioChunk({
@@ -205,33 +266,47 @@ export class AiService {
     targetLanguage = "en-IN",
     timestampMs = 0,
   }) {
-    const normalizedSpeaker = speaker === "Patient" || portalRole === "patient" ? "Patient" : "Doctor";
+    const normalizedSpeaker = normalizeSpeakerRole(speaker, portalRole);
     const normalizedPortal = normalizedSpeaker === "Patient" ? "patient" : "doctor";
+    const resolvedTarget = String(targetLanguage || "en-IN").trim() || "en-IN";
 
     let sttResult;
     try {
-      sttResult = await this.callSarvamStt({ buffer, mimeType, filename });
+      sttResult = await this.callSarvamStt({
+        buffer,
+        mimeType,
+        filename,
+        mode: "codemix",
+      });
     } catch {
       // R11 resilience fallback when STT service is unavailable or unconfigured
       sttResult = {
-        transcript: `[Audio chunk captured via fallback path; verify speech manually]`,
+        transcript: `[Audio chunk captured from ${normalizedSpeaker} via fallback path; verify speech manually]`,
         detectedLanguage: "unknown",
         languageProbability: 0,
       };
     }
 
     const originalText = sttResult.transcript;
-    const englishText = originalText;
-    const translatedText = await this.translateText({
-      text: originalText,
-      targetLanguage,
-    });
+    const detectedLanguage = sttResult.detectedLanguage || "unknown";
+    const englishText =
+      (await this.normalizeToEnglish({
+        text: originalText,
+        detectedLanguage,
+      })) || originalText;
+
+    const translatedText =
+      (await this.translateText({
+        text: originalText,
+        sourceLanguage: detectedLanguage,
+        targetLanguage: resolvedTarget,
+      })) || originalText;
 
     const subtitle = {
       speaker: normalizedSpeaker,
-      detectedLanguage: sttResult.detectedLanguage,
+      detectedLanguage,
       languageProbability: sttResult.languageProbability,
-      targetLanguage,
+      targetLanguage: resolvedTarget,
       originalText,
       englishText,
       translatedText,
@@ -241,7 +316,7 @@ export class AiService {
     const dialogueTurn = {
       role: normalizedSpeaker,
       sourcePortal: normalizedPortal,
-      detectedLanguage: sttResult.detectedLanguage,
+      detectedLanguage,
       originalText,
       englishText,
       translatedText,
@@ -251,7 +326,7 @@ export class AiService {
     return {
       subtitle,
       dialogueTurn,
-      detectedLanguage: sttResult.detectedLanguage,
+      detectedLanguage,
     };
   }
 
@@ -383,7 +458,7 @@ export class AiService {
     const medsList = (patient?.medications || []).join(", ") || "None documented";
     const allergiesList = (patient?.allergies || []).join(", ") || "None documented";
 
-    const apiKey = process.env.SARVAM_API_KEY;
+    const apiKey = String(process.env.SARVAM_API_KEY || "").trim();
     if (!apiKey) {
       return this.buildGroundedFallbackSoap({
         transcript,
@@ -526,6 +601,24 @@ export class CallSession extends EventEmitter {
     this.updatedAt = Date.now();
     this.emit("started", this.getSnapshot());
     return this;
+  }
+
+  // Zero-storage purge on consent revoke while keeping an active call session intact
+  purgeSensitiveData(reason = "consent_revoked") {
+    this.subtitles = [];
+    this.dialogues = [];
+    this.detectedLanguages = [];
+    this.latestSoapNote = null;
+    this.totalAudioSeconds = 0;
+    this.totalCostUsd = 0;
+    this.updatedAt = Date.now();
+    this.emit("dataPurged", {
+      sessionId: this.sessionId,
+      callId: this.callId,
+      reason,
+      purgedAt: this.updatedAt,
+    });
+    return this.getSnapshot();
   }
 
   getTranscript() {
@@ -811,6 +904,18 @@ export class CallSessionManager extends EventEmitter {
     if (!callId) return undefined;
     const sessionId = this.sessionIdByCallId.get(callId);
     return sessionId ? this.sessionsById.get(sessionId) : undefined;
+  }
+
+  purgeSessionData(sessionOrCallId, reason = "consent_revoked") {
+    const session =
+      (sessionOrCallId && typeof sessionOrCallId === "object" && sessionOrCallId.purgeSensitiveData
+        ? sessionOrCallId
+        : null) ||
+      this.getSession(sessionOrCallId) ||
+      this.getSessionByCallId(sessionOrCallId);
+
+    if (!session) return null;
+    return session.purgeSensitiveData(reason);
   }
 
   getOrCreateSession(config = {}) {

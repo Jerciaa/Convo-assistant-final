@@ -4,7 +4,7 @@ import Visit from "../models/Visit.js";
 import Patient from "../models/Patient.js";
 import AuditLog from "../models/AuditLog.js";
 import { authenticate, authorizeRoles } from "../middleware/auth.js";
-import { aiService } from "../services/aiService.js";
+import { aiService, callSessionManager } from "../services/aiService.js";
 
 const router = express.Router();
 const upload = multer({
@@ -53,6 +53,7 @@ function purgeUnconsentedSoapAndBuffers(visit) {
   visit.dialogueSummary = "";
   visit.transcript = "";
   visit.englishTranscript = "";
+  visit.detectedLanguages = [];
   visit.aiFallbackUsed = false;
   visit.fallbackReason = "";
   visit.generationTimeMs = 0;
@@ -78,15 +79,34 @@ function purgeUnconsentedSoapAndBuffers(visit) {
     visit.patientSummary = "";
     visit.nextAppointment = "";
   }
+
+  const session = callSessionManager.getSessionByCallId(String(visit._id));
+  if (session) {
+    session.purgeSensitiveData("consent_revoked");
+  }
 }
 
 async function finalizeCallTermination(visit, actorRole) {
+  const startedAt = Date.now();
   visit.callActive = false;
   visit.callEndedAt = new Date();
   visit.webrtcOffer = null;
   visit.webrtcAnswer = null;
   visit.doctorIceCandidates = [];
   visit.patientIceCandidates = [];
+
+  const session = callSessionManager.getSessionByCallId(String(visit._id));
+  if (session && isDualConsentActive(visit)) {
+    if (!visit.subtitles?.length && session.subtitles?.length) {
+      visit.subtitles = session.subtitles;
+    }
+    if (!visit.dialogues?.length && session.dialogues?.length) {
+      visit.dialogues = session.dialogues;
+    }
+  }
+  if (session) {
+    callSessionManager.endSession(session.sessionId, "call_ended");
+  }
 
   if (!isDualConsentActive(visit)) {
     purgeUnconsentedSoapAndBuffers(visit);
@@ -97,15 +117,56 @@ async function finalizeCallTermination(visit, actorRole) {
     return visit;
   }
 
-  const generatedDialogue = aiService.formatDialogues(visit.dialogues || []);
+  const generatedDialogue =
+    visit.dialogueSummary || aiService.formatDialogues(visit.dialogues || []);
+  const generatedTranscript =
+    visit.transcript ||
+    aiService.subtitlePlugin.formatTranscriptFromSubtitles(visit.subtitles || []);
+
   if (generatedDialogue) {
     visit.dialogueSummary = generatedDialogue;
     visit.englishTranscript = generatedDialogue;
   }
+  if (generatedTranscript) {
+    visit.transcript = generatedTranscript;
+  }
 
-  if (!["APPROVED", "REJECTED"].includes(visit.status)) {
+  const hasCapturedSpeech = Boolean(
+    (generatedDialogue || generatedTranscript || "").trim()
+  );
+
+  if (hasCapturedSpeech && visit.status !== "APPROVED") {
+    const soapResult = await aiService.generateGroundedSoapNote({
+      transcript: visit.transcript,
+      englishNormalizedTranscript: visit.englishTranscript,
+      dialogueSummary: visit.dialogueSummary,
+      patient: visit.patientId || {},
+      visitType: visit.visitType,
+    });
+
+    const elapsedMs = Date.now() - startedAt;
+    visit.soapDraft = soapResult.soapDraft;
+    if (!visit.patientSummary && soapResult.patientSummary) {
+      visit.patientSummary = soapResult.patientSummary;
+    }
+    if (!visit.nextAppointment && soapResult.nextAppointment) {
+      visit.nextAppointment = soapResult.nextAppointment;
+    }
+    visit.aiFallbackUsed = Boolean(soapResult.fallbackUsed);
+    visit.fallbackReason = soapResult.fallbackReason || "";
+    visit.generationTimeMs = elapsedMs;
+    visit.estimatedCostUsd = Number(
+      (Number(visit.estimatedCostUsd || 0) + Number(soapResult.estimatedCostUsd || 0)).toFixed(6)
+    );
+    visit.qualityScore = Number(soapResult.qualityScore || 0);
+    visit.withinLatencySla = elapsedMs <= 90000;
+    if (!["APPROVED", "REJECTED"].includes(visit.status)) {
+      visit.status = soapResult.fallbackUsed ? "MANUAL_FALLBACK" : "DRAFT_READY";
+    }
+  } else if (!["APPROVED", "REJECTED"].includes(visit.status)) {
     visit.status = "CALL_ENDED";
   }
+
   await visit.save();
 
   if (generatedDialogue) {
@@ -116,7 +177,7 @@ async function finalizeCallTermination(visit, actorRole) {
       patientName: visit.patientId?.name || "",
       actorRole,
       details:
-        "Generated role-labeled Doctor:/Patient: dialogue summary automatically on call cut.",
+        "Generated role-labeled Doctor:/Patient: dialogue summary and SOAP note automatically on call end.",
     });
   }
 
@@ -198,7 +259,7 @@ router.post("/", async (req, res) => {
 // Immediate two-way call connection (no ringing wait)
 router.post("/:id/call/start", async (req, res) => {
   try {
-    const visit = await Visit.findById(req.params.id);
+    const visit = await Visit.findById(req.params.id).populate("patientId");
     if (!visit) return res.status(404).json({ error: "Visit not found" });
 
     visit.webrtcOffer = req.body?.offer || visit.webrtcOffer;
@@ -211,6 +272,16 @@ router.post("/:id/call/start", async (req, res) => {
     if (!["APPROVED", "REJECTED"].includes(visit.status)) {
       visit.status = "IN_CALL";
     }
+
+    if (isDualConsentActive(visit)) {
+      callSessionManager.getOrCreateSession({
+        callId: String(visit._id),
+        sessionId: `visit_${visit._id}`,
+        patient: visit.patientId || {},
+        visitType: visit.visitType,
+      });
+    }
+
     await visit.save();
 
     const populated = await Visit.findById(visit._id)
@@ -241,6 +312,14 @@ router.post("/:id/call/toggle", async (req, res) => {
       visit.callEndedAt = null;
       if (!["APPROVED", "REJECTED"].includes(visit.status)) {
         visit.status = "IN_CALL";
+      }
+      if (isDualConsentActive(visit)) {
+        callSessionManager.getOrCreateSession({
+          callId: String(visit._id),
+          sessionId: `visit_${visit._id}`,
+          patient: visit.patientId || {},
+          visitType: visit.visitType,
+        });
       }
       await visit.save();
     } else {
@@ -311,6 +390,14 @@ router.post("/:id/consent/grant", async (req, res) => {
 
     visit.doctorConsent = "GRANTED";
     syncConsentState(visit);
+    if (isDualConsentActive(visit)) {
+      callSessionManager.getOrCreateSession({
+        callId: String(visit._id),
+        sessionId: `visit_${visit._id}`,
+        patient: visit.patientId || {},
+        visitType: visit.visitType,
+      });
+    }
     await visit.save();
 
     await AuditLog.create({
@@ -371,6 +458,7 @@ router.post("/:id/consent/withdraw", async (req, res) => {
     const patientId = visit.patientId?._id || visit.patientId || null;
     const patientName = visit.patientId?.name || "";
 
+    callSessionManager.endSession(`visit_${visit._id}`, "consent_withdrawn");
     await AuditLog.deleteMany({ visitId: visit._id });
     await Visit.deleteOne({ _id: visit._id });
 
@@ -401,6 +489,7 @@ router.post("/:id/subtitle-chunk", upload.single("audio"), async (req, res) => {
     // Strict zero storage of transcript/SOAP data when consent is not active
     if (!isDualConsentActive(visit)) {
       purgeUnconsentedSoapAndBuffers(visit);
+      await visit.save();
       return res.status(200).json({
         stored: false,
         reason: "CONSENT_INACTIVE",
@@ -500,6 +589,7 @@ router.post("/:id/process-audio", upload.single("audio"), async (req, res) => {
     // Strict zero storage of transcript/SOAP data when consent is not active
     if (!isDualConsentActive(visit)) {
       purgeUnconsentedSoapAndBuffers(visit);
+      await visit.save();
       const populated = await Visit.findById(visit._id)
         .populate("patientId", "-passwordHash")
         .populate("doctorId", "-passwordHash");

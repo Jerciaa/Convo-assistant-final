@@ -294,7 +294,6 @@ export default function DoctorWorkspace({ doctor }) {
     }
   }
 
-  // Merged Consent / Revoke / Re-Consent toggle independent of call connection state
   async function handleToggleConsent() {
     if (!activeVisit || busyAction) return;
     setErrorMessage("");
@@ -395,7 +394,6 @@ export default function DoctorWorkspace({ doctor }) {
     return res.visit;
   }
 
-  // Single merged Call / Cut Call button
   async function handleToggleCall() {
     if (!activeVisit || busyAction) return;
     setErrorMessage("");
@@ -685,7 +683,7 @@ export default function DoctorWorkspace({ doctor }) {
                   </h2>
                   <p className="muted">
                     {activeVisit.visitType} · Autonomous Language Detection · Doctor:{" "}
-                    {activeVisit.doctorId?.name || doctor.name}
+                    {activeVisit.doctorId?.name || doctor?.name}
                   </p>
                 </div>
                 <div className="status-group">
@@ -715,7 +713,6 @@ export default function DoctorWorkspace({ doctor }) {
               </div>
 
               <div className="action-bar">
-                {/* Single merged Call / Cut Call button */}
                 <button
                   type="button"
                   className={`btn ${callIsActive ? "btn-danger" : "btn-secondary"}`}
@@ -732,7 +729,6 @@ export default function DoctorWorkspace({ doctor }) {
                     : "Call"}
                 </button>
 
-                {/* Merged Consent / Revoke / Re-Consent toggle independent of call connection */}
                 <button
                   type="button"
                   className={`btn ${doctorConsentState === "GRANTED" ? "btn-ghost" : "btn-success"}`}
