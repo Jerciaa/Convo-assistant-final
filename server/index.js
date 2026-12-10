@@ -9,7 +9,7 @@ import "./models/AuditLog.js";
 import authRoutes from "./routes/auth.js";
 import visitsRoutes from "./routes/visits.js";
 import patientPortalRoutes from "./routes/patientPortal.js";
-import auditAnalyticsRoutes from "./routes/auditAnalytics.js";
+import adminRoutes from "./routes/admin.js";
 import { callSessionManager } from "./services/aiService.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -38,8 +38,7 @@ app.get("/api/health", (_req, res) => {
 app.use("/api/auth", authRoutes);
 app.use("/api/visits", visitsRoutes);
 app.use("/api/patient-portal", patientPortalRoutes);
-app.use("/api/audit", auditAnalyticsRoutes);
-app.use("/api/analytics", auditAnalyticsRoutes);
+app.use("/api/admin", adminRoutes);
 
 const clientDistDir = path.join(repoRoot, "client", "dist");
 if (fs.existsSync(clientDistDir)) {
