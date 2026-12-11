@@ -314,11 +314,12 @@ export default function DoctorWorkspace({ doctor }) {
     try {
       const res = await apiRequest("/visits", {
         method: "POST",
-        body: JSON.stringify({ patientId: selectedPatientId, visitType }),
+        body: JSON.stringify({ patientId: selectedPatientId, visitType, targetLanguage }),
       });
+      const created = res?.visit || res;
       setStatusMessage("New consultation visit created.");
-      await refreshWorkspace(res.visit._id);
-      syncVisitState(res.visit);
+      await refreshWorkspace(created._id);
+      syncVisitState(created);
     } catch (err) {
       setErrorMessage(err.message);
     }
