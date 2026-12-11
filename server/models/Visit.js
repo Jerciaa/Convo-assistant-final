@@ -133,8 +133,9 @@ const visitSchema = new mongoose.Schema(
     },
     doctorId: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "User",
+      ref: "Doctor",
       default: null,
+      index: true,
     },
     doctorName: {
       type: String,
@@ -253,4 +254,4 @@ const visitSchema = new mongoose.Schema(
   }
 );
 
-export default mongoose.model("Visit", visitSchema);
+export default mongoose.models.Visit || mongoose.model("Visit", visitSchema);
