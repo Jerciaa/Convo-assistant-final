@@ -18,6 +18,34 @@ import {
 } from "lucide-react";
 import { apiRequest, downloadPatientSoapArchive } from "../api.js";
 
+const ALLOWED_LOGIN_PATIENTS = [
+  {
+    name: "Meera Krishnan",
+    email: "meera.krishnan@patient.demo",
+    language: "ta-IN",
+  },
+  {
+    name: "Rahul Sharma",
+    email: "rahul.sharma@patient.demo",
+    language: "hi-IN",
+  },
+  {
+    name: "Arjun Menon",
+    email: "arjun.menon@patient.demo",
+    language: "ml-IN",
+  },
+];
+
+function isAllowedLoginPatient(patient) {
+  const name = String(patient?.name || "").trim().toLowerCase();
+  const email = String(patient?.email || "").trim().toLowerCase();
+  return ALLOWED_LOGIN_PATIENTS.some(
+    (allowed) =>
+      allowed.name.toLowerCase() === name ||
+      (email && allowed.email.toLowerCase() === email)
+  );
+}
+
 const VISIT_TYPES = [
   "Primary Care Follow-up",
   "Acute Symptom Triage",
@@ -177,12 +205,20 @@ export default function DoctorWorkspace({ doctor }) {
         apiRequest("/visits/patients"),
         apiRequest("/visits"),
       ]);
-      const loadedPatients = patientRes.patients || [];
-      const loadedVisits = visitRes.visits || [];
+      const loadedPatients = (patientRes.patients || []).filter(isAllowedLoginPatient);
+      const allowedIds = new Set(loadedPatients.map((p) => String(p._id)));
+      const loadedVisits = (visitRes.visits || []).filter((v) => {
+        const pid = v?.patientId?._id || v?.patientId;
+        if (!pid) return true;
+        return allowedIds.has(String(pid)) || isAllowedLoginPatient(v.patientId);
+      });
       setPatients(loadedPatients);
       setVisits(loadedVisits);
 
-      if (!selectedPatientId && loadedPatients.length > 0) {
+      if (
+        (!selectedPatientId || !allowedIds.has(String(selectedPatientId))) &&
+        loadedPatients.length > 0
+      ) {
         setSelectedPatientId(loadedPatients[0]._id);
       }
 
@@ -314,12 +350,11 @@ export default function DoctorWorkspace({ doctor }) {
     try {
       const res = await apiRequest("/visits", {
         method: "POST",
-        body: JSON.stringify({ patientId: selectedPatientId, visitType, targetLanguage }),
+        body: JSON.stringify({ patientId: selectedPatientId, visitType }),
       });
-      const created = res?.visit || res;
       setStatusMessage("New consultation visit created.");
-      await refreshWorkspace(created._id);
-      syncVisitState(created);
+      await refreshWorkspace(res.visit._id);
+      syncVisitState(res.visit);
     } catch (err) {
       setErrorMessage(err.message);
     }
