@@ -1,32 +1,54 @@
-// server/models/AuditLog.js
 import mongoose from "mongoose";
 
 const auditLogSchema = new mongoose.Schema(
   {
+    visitId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Visit",
+      default: null,
+      index: true,
+    },
+    patientId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Patient",
+      default: null,
+      index: true,
+    },
+    patientName: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    actorId: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    actorRole: {
+      type: String,
+      enum: ["doctor", "patient", "admin", "system"],
+      default: "system",
+      index: true,
+    },
     action: {
       type: String,
-      enum: [
-        "CONSENT_GRANTED",
-        "CONSENT_REVOKED_PURGED",
-        "CONSENT_WITHDRAWN_PURGED",
-        "DIALOGUE_SUMMARY_GENERATED",
-        "TRANSCRIPT_GENERATED",
-        "SOAP_DRAFT_GENERATED",
-        "SOAP_EDITED",
-        "SOAP_APPROVED",
-        "SOAP_REJECTED",
-        "AI_FALLBACK_TRIGGERED",
-        "ARCHIVE_EXPORTED",
-      ],
       required: true,
+      trim: true,
+      index: true,
     },
-    visitId: { type: mongoose.Schema.Types.ObjectId, ref: "Visit", default: null },
-    patientId: { type: mongoose.Schema.Types.ObjectId, ref: "Patient", default: null },
-    patientName: { type: String, default: "" },
-    actorRole: { type: String, enum: ["doctor", "patient", "admin", "system"], required: true },
-    details: { type: String, default: "" },
+    details: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    metadata: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {},
+    },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+  }
 );
 
-export default mongoose.models.AuditLog || mongoose.model("AuditLog", auditLogSchema);
+export default mongoose.model("AuditLog", auditLogSchema);

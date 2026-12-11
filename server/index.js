@@ -2,6 +2,14 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const repoRoot = path.resolve(__dirname, "..");
+
+dotenv.config({ path: path.join(repoRoot, ".env") });
+dotenv.config();
+
 import express from "express";
 import cors from "cors";
 import mongoose from "mongoose";
@@ -11,13 +19,6 @@ import visitsRoutes from "./routes/visits.js";
 import patientPortalRoutes from "./routes/patientPortal.js";
 import adminRoutes from "./routes/admin.js";
 import { callSessionManager } from "./services/aiService.js";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const repoRoot = path.resolve(__dirname, "..");
-
-dotenv.config({ path: path.join(repoRoot, ".env") });
-dotenv.config();
 
 const app = express();
 const PORT = Number(process.env.PORT || 5000);

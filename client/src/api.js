@@ -22,7 +22,15 @@ export async function apiRequest(path, options = {}) {
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(`/api${path}`, {
+  const normalizedPath = path.startsWith("/api/")
+    ? path.slice(4)
+    : path === "/api"
+    ? "/"
+    : path.startsWith("/")
+    ? path
+    : `/${path}`;
+
+  const res = await fetch(`/api${normalizedPath}`, {
     ...options,
     headers,
   });
@@ -32,6 +40,47 @@ export async function apiRequest(path, options = {}) {
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
+}
+
+export async function sendCallSignal(visitId, signalPayload) {
+  return apiRequest(`/visits/${visitId}/webrtc-signal`, {
+    method: "POST",
+    body: JSON.stringify(signalPayload),
+  });
+}
+
+export async function pollCallSignals(visitId, role, since = 0) {
+  const params = new URLSearchParams({ role, since: String(since) });
+  return apiRequest(`/visits/${visitId}/webrtc-signal?${params.toString()}`);
+}
+
+export async function uploadSpeechChunk({ visitId, role, blob, mimeType }) {
+  const formData = new FormData();
+  formData.append("audio", blob, `${role}-chunk.webm`);
+  formData.append("role", role);
+  formData.append("mimeType", mimeType || "audio/webm");
+
+  return apiRequest(`/visits/${visitId}/audio-chunk`, {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export async function translateTextApi({
+  text,
+  targetLanguageCode = "en-IN",
+  sourceLanguageCode = "auto",
+  model = "mayura:v1",
+}) {
+  return apiRequest("/translate", {
+    method: "POST",
+    body: JSON.stringify({
+      text,
+      targetLanguageCode,
+      sourceLanguageCode,
+      model,
+    }),
+  });
 }
 
 export async function downloadPatientSoapArchive(patientId, patientCode = "patient") {

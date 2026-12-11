@@ -40,8 +40,15 @@ const DEFAULT_LANGUAGES = [
 ];
 
 const RTC_CONFIG = {
-  iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ],
 };
+
+function stripSpeakerPrefix(text) {
+  return String(text || "").replace(/^(Doctor|Patient)\s*:\s*/i, "").trim();
+}
 
 export default function DoctorWorkspace({ doctor }) {
   const [patients, setPatients] = useState([]);
@@ -75,6 +82,7 @@ export default function DoctorWorkspace({ doctor }) {
   const remoteAudioRef = useRef(null);
   const appliedAnswerRef = useRef("");
   const appliedCandidateCountRef = useRef(0);
+  const queuedCandidatesRef = useRef([]);
   const activeVisitIdRef = useRef("");
   const inVoiceCallRef = useRef(false);
 
@@ -104,7 +112,11 @@ export default function DoctorWorkspace({ doctor }) {
 
   const teardownLocalMediaAndPeer = useCallback(() => {
     if (pcRef.current) {
-      pcRef.current.close();
+      try {
+        pcRef.current.close();
+      } catch {
+        // Ignore peer connection close errors
+      }
       pcRef.current = null;
     }
     if (callStreamRef.current) {
@@ -116,6 +128,7 @@ export default function DoctorWorkspace({ doctor }) {
     }
     appliedAnswerRef.current = "";
     appliedCandidateCountRef.current = 0;
+    queuedCandidatesRef.current = [];
     setInVoiceCall(false);
   }, []);
 
@@ -127,7 +140,8 @@ export default function DoctorWorkspace({ doctor }) {
           String(t.role || t.speaker || "").toLowerCase() === "patient"
             ? "Patient"
             : "Doctor";
-        return `${speakerLabel}: ${t.englishText || t.originalText}`;
+        const body = stripSpeakerPrefix(t.englishText || t.originalText);
+        return `${speakerLabel}: ${body}`;
       })
       .join("\n");
   }
@@ -226,6 +240,8 @@ export default function DoctorWorkspace({ doctor }) {
               const nextSubCount = current.subtitles?.length || 0;
               const prevDlgCount = prev.dialogues?.length || 0;
               const nextDlgCount = current.dialogues?.length || 0;
+              const prevCandCount = prev.patientIceCandidates?.length || 0;
+              const nextCandCount = current.patientIceCandidates?.length || 0;
               if (
                 prev.status !== current.status ||
                 prev.callActive !== current.callActive ||
@@ -235,6 +251,7 @@ export default function DoctorWorkspace({ doctor }) {
                 prev.dialogueSummary !== current.dialogueSummary ||
                 prevSubCount !== nextSubCount ||
                 prevDlgCount !== nextDlgCount ||
+                prevCandCount !== nextCandCount ||
                 Boolean(prev.webrtcAnswer) !== Boolean(current.webrtcAnswer)
               ) {
                 if (current.dialogueSummary) {
@@ -250,7 +267,7 @@ export default function DoctorWorkspace({ doctor }) {
           }
         })
         .catch(() => {});
-    }, 2500);
+    }, 2000);
     return () => clearInterval(timer);
   }, [teardownLocalMediaAndPeer, stopRecordingStream]);
 
@@ -260,18 +277,31 @@ export default function DoctorWorkspace({ doctor }) {
     if (!pc || !answer || appliedAnswerRef.current === JSON.stringify(answer)) return;
 
     appliedAnswerRef.current = JSON.stringify(answer);
-    pc.setRemoteDescription(new RTCSessionDescription(answer)).catch(() => {});
+    pc.setRemoteDescription(new RTCSessionDescription(answer))
+      .then(async () => {
+        while (queuedCandidatesRef.current.length > 0) {
+          const cand = queuedCandidatesRef.current.shift();
+          await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        }
+      })
+      .catch(() => {});
   }, [activeVisit?.webrtcAnswer]);
 
   useEffect(() => {
     const pc = pcRef.current;
     const candidates = activeVisit?.patientIceCandidates || [];
-    if (!pc || !pc.remoteDescription || candidates.length <= appliedCandidateCountRef.current) {
+    if (!pc || candidates.length <= appliedCandidateCountRef.current) {
       return;
     }
 
     const fresh = candidates.slice(appliedCandidateCountRef.current);
     appliedCandidateCountRef.current = candidates.length;
+
+    if (!pc.remoteDescription || !pc.remoteDescription.type) {
+      queuedCandidatesRef.current.push(...fresh);
+      return;
+    }
+
     fresh.forEach((cand) => {
       pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
     });
@@ -347,21 +377,36 @@ export default function DoctorWorkspace({ doctor }) {
 
   async function connectImmediateVoiceCall() {
     if (!activeVisit) return null;
-    const localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    teardownLocalMediaAndPeer();
+
+    const localStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video: false,
+    });
     callStreamRef.current = localStream;
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
     pcRef.current = pc;
     appliedAnswerRef.current = "";
     appliedCandidateCountRef.current = 0;
+    queuedCandidatesRef.current = [];
 
-    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+    localStream.getAudioTracks().forEach((track) => {
+      track.enabled = true;
+      pc.addTrack(track, localStream);
+    });
 
     pc.ontrack = (event) => {
-      if (remoteAudioRef.current && event.streams[0]) {
-        remoteAudioRef.current.srcObject = event.streams[0];
-        remoteAudioRef.current.play().catch(() => {});
-      }
+      const audioEl = remoteAudioRef.current;
+      if (!audioEl) return;
+      audioEl.srcObject = event.streams?.[0] || new MediaStream([event.track]);
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
+      audioEl.play().catch(() => {});
     };
 
     pc.onicecandidate = (event) => {
@@ -373,12 +418,18 @@ export default function DoctorWorkspace({ doctor }) {
       }
     };
 
-    const offer = await pc.createOffer();
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.muted = false;
+      remoteAudioRef.current.volume = 1.0;
+      remoteAudioRef.current.play().catch(() => {});
+    }
+
+    const offer = await pc.createOffer({ offerToReceiveAudio: true });
     await pc.setLocalDescription(offer);
 
     const res = await apiRequest(`/visits/${activeVisit._id}/call/start`, {
       method: "POST",
-      body: JSON.stringify({ offer }),
+      body: JSON.stringify({ offer: pc.localDescription || offer }),
     });
     setInVoiceCall(true);
     return res.visit;
@@ -432,6 +483,7 @@ export default function DoctorWorkspace({ doctor }) {
     const formData = new FormData();
     formData.append("audio", blob, "chunk.webm");
     formData.append("speaker", "Doctor");
+    formData.append("role", "doctor");
     formData.append("languageCode", "unknown");
     formData.append("targetLanguage", targetLanguage);
     formData.append("mode", subtitleMode);
@@ -463,11 +515,22 @@ export default function DoctorWorkspace({ doctor }) {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       recordStreamRef.current = stream;
       chunksRef.current = [];
 
-      const recorder = new MediaRecorder(stream);
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((t) =>
+        MediaRecorder.isTypeSupported(t)
+      );
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
 
       recorder.ondataavailable = (event) => {
@@ -478,7 +541,9 @@ export default function DoctorWorkspace({ doctor }) {
       };
 
       recorder.onstop = async () => {
-        const fullBlob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        const fullBlob = new Blob(chunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
         if (fullBlob.size > 0) {
           await processFullAudioBlob(fullBlob, "consultation.webm");
         }
@@ -495,7 +560,9 @@ export default function DoctorWorkspace({ doctor }) {
   async function processFullAudioBlob(blob, filename = "upload.webm") {
     if (!activeVisit) return;
     setErrorMessage("");
-    setStatusMessage("Running transcription, translation, dialogue summary, and grounded SOAP draft...");
+    setStatusMessage(
+      "Running transcription, translation, dialogue summary, and grounded SOAP draft..."
+    );
     const formData = new FormData();
     formData.append("audio", blob, filename);
     formData.append("speaker", "Doctor");
@@ -583,16 +650,20 @@ export default function DoctorWorkspace({ doctor }) {
   }
 
   function renderSubtitleLine(sub) {
+    const orig = stripSpeakerPrefix(sub.originalText);
+    const eng = stripSpeakerPrefix(sub.englishText);
+    const trans = stripSpeakerPrefix(sub.translatedText);
+
     if (subtitleMode === "english") {
-      return sub.englishText || sub.originalText;
+      return eng || orig;
     }
     if (subtitleMode === "target_lang") {
-      return sub.translatedText || sub.originalText;
+      return trans || orig;
     }
-    if (sub.translatedText && sub.translatedText !== sub.originalText) {
-      return `${sub.originalText}  —  ${sub.translatedText}`;
+    if (trans && trans !== orig) {
+      return `${orig}  —  ${trans}`;
     }
-    return sub.originalText;
+    return orig;
   }
 
   return (

@@ -30,8 +30,15 @@ const DEFAULT_LANGUAGES = [
 const AVAILABILITY_OPTIONS = ["AVAILABLE", "IN_CALL", "BUSY", "OFFLINE"];
 
 const RTC_CONFIG = {
-  iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ],
 };
+
+function stripSpeakerPrefix(text) {
+  return String(text || "").replace(/^(Doctor|Patient)\s*:\s*/i, "").trim();
+}
 
 export default function PatientPortal({ patient: initialPatient }) {
   const [patient, setPatient] = useState(initialPatient || null);
@@ -59,6 +66,7 @@ export default function PatientPortal({ patient: initialPatient }) {
   const remoteAudioRef = useRef(null);
   const appliedOfferRef = useRef("");
   const appliedCandidateCountRef = useRef(0);
+  const queuedCandidatesRef = useRef([]);
   const selectedVisitIdRef = useRef("");
   const inVoiceCallRef = useRef(false);
 
@@ -88,7 +96,11 @@ export default function PatientPortal({ patient: initialPatient }) {
 
   const teardownCallMedia = useCallback(() => {
     if (pcRef.current) {
-      pcRef.current.close();
+      try {
+        pcRef.current.close();
+      } catch {
+        // Ignore peer connection close errors
+      }
       pcRef.current = null;
     }
     if (callStreamRef.current) {
@@ -100,11 +112,43 @@ export default function PatientPortal({ patient: initialPatient }) {
     }
     appliedOfferRef.current = "";
     appliedCandidateCountRef.current = 0;
+    queuedCandidatesRef.current = [];
     setInVoiceCall(false);
   }, []);
 
   const activeVisit =
     visits.find((v) => String(v._id) === String(selectedVisitId)) || visits[0] || null;
+
+  const flushQueuedIceCandidates = useCallback(async (pc) => {
+    if (!pc || !pc.remoteDescription || !pc.remoteDescription.type) return;
+    while (queuedCandidatesRef.current.length > 0) {
+      const cand = queuedCandidatesRef.current.shift();
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(cand));
+      } catch {
+        // Ignore stale candidate errors
+      }
+    }
+  }, []);
+
+  const applyRemoteOfferIfNeeded = useCallback(
+    async (pc, visitId, offer) => {
+      if (!pc || !visitId || !offer) return;
+      const serialized = JSON.stringify(offer);
+      if (appliedOfferRef.current === serialized) return;
+
+      appliedOfferRef.current = serialized;
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      await flushQueuedIceCandidates(pc);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await apiRequest(`/patient-portal/visits/${visitId}/call/answer`, {
+        method: "POST",
+        body: JSON.stringify({ answer: pc.localDescription || answer }),
+      });
+    },
+    [flushQueuedIceCandidates]
+  );
 
   const refreshPatientData = useCallback(
     async (preferredVisitId = null) => {
@@ -168,41 +212,34 @@ export default function PatientPortal({ patient: initialPatient }) {
           }
         })
         .catch(() => {});
-    }, 2500);
+    }, 2000);
     return () => clearInterval(timer);
   }, [teardownCallMedia, stopRecordingStream]);
 
   useEffect(() => {
     const pc = pcRef.current;
     const offer = activeVisit?.webrtcOffer;
-    if (!pc || !offer) return;
-    const serialized = JSON.stringify(offer);
-    if (appliedOfferRef.current === serialized) return;
+    if (!pc || !offer || !activeVisit?._id) return;
 
-    appliedOfferRef.current = serialized;
-    pc.setRemoteDescription(new RTCSessionDescription(offer))
-      .then(() => pc.createAnswer())
-      .then((answer) => pc.setLocalDescription(answer).then(() => answer))
-      .then((answer) => {
-        if (activeVisit?._id) {
-          return apiRequest(`/patient-portal/visits/${activeVisit._id}/call/answer`, {
-            method: "POST",
-            body: JSON.stringify({ answer }),
-          });
-        }
-        return null;
-      })
-      .catch(() => {});
-  }, [activeVisit?._id, activeVisit?.webrtcOffer]);
+    applyRemoteOfferIfNeeded(pc, activeVisit._id, offer).catch((err) => {
+      console.error("[Patient WebRTC Offer Error]", err);
+    });
+  }, [activeVisit?._id, activeVisit?.webrtcOffer, applyRemoteOfferIfNeeded]);
 
   useEffect(() => {
     const pc = pcRef.current;
     const candidates = activeVisit?.doctorIceCandidates || [];
-    if (!pc || !pc.remoteDescription || candidates.length <= appliedCandidateCountRef.current) {
+    if (!pc || candidates.length <= appliedCandidateCountRef.current) {
       return;
     }
     const fresh = candidates.slice(appliedCandidateCountRef.current);
     appliedCandidateCountRef.current = candidates.length;
+
+    if (!pc.remoteDescription || !pc.remoteDescription.type) {
+      queuedCandidatesRef.current.push(...fresh);
+      return;
+    }
+
     fresh.forEach((cand) => {
       pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
     });
@@ -262,21 +299,37 @@ export default function PatientPortal({ patient: initialPatient }) {
 
   async function connectPatientVoiceCall() {
     if (!activeVisit) return;
-    const localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    teardownCallMedia();
+
+    const localStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video: false,
+    });
     callStreamRef.current = localStream;
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
     pcRef.current = pc;
     appliedOfferRef.current = "";
     appliedCandidateCountRef.current = 0;
+    queuedCandidatesRef.current = [];
 
-    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+    localStream.getAudioTracks().forEach((track) => {
+      track.enabled = true;
+      pc.addTrack(track, localStream);
+    });
 
     pc.ontrack = (event) => {
-      if (remoteAudioRef.current && event.streams[0]) {
-        remoteAudioRef.current.srcObject = event.streams[0];
-        remoteAudioRef.current.play().catch(() => {});
-      }
+      const audioEl = remoteAudioRef.current;
+      if (!audioEl) return;
+      const incomingStream = event.streams?.[0] || new MediaStream([event.track]);
+      audioEl.srcObject = incomingStream;
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
+      audioEl.play().catch(() => {});
     };
 
     pc.onicecandidate = (event) => {
@@ -288,15 +341,19 @@ export default function PatientPortal({ patient: initialPatient }) {
       }
     };
 
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.muted = false;
+      remoteAudioRef.current.volume = 1.0;
+      remoteAudioRef.current.play().catch(() => {});
+    }
+
     if (activeVisit.webrtcOffer) {
-      appliedOfferRef.current = JSON.stringify(activeVisit.webrtcOffer);
-      await pc.setRemoteDescription(new RTCSessionDescription(activeVisit.webrtcOffer));
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      await apiRequest(`/patient-portal/visits/${activeVisit._id}/call/answer`, {
-        method: "POST",
-        body: JSON.stringify({ answer }),
-      });
+      await applyRemoteOfferIfNeeded(pc, activeVisit._id, activeVisit.webrtcOffer);
+      const existingCandidates = activeVisit.doctorIceCandidates || [];
+      appliedCandidateCountRef.current = existingCandidates.length;
+      for (const cand of existingCandidates) {
+        await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      }
     } else {
       await apiRequest(`/patient-portal/visits/${activeVisit._id}/call/toggle`, {
         method: "POST",
@@ -317,13 +374,18 @@ export default function PatientPortal({ patient: initialPatient }) {
     try {
       if (!currentlyActive) {
         await connectPatientVoiceCall();
-        setStatusMessage("Connected to consultation call.");
+        setStatusMessage("Connected to two-way consultation call.");
       } else {
         stopRecordingStream();
         teardownCallMedia();
         await apiRequest(`/patient-portal/visits/${activeVisit._id}/call/end`, {
           method: "POST",
-        });
+        }).catch(() =>
+          apiRequest(`/patient-portal/visits/${activeVisit._id}/call/toggle`, {
+            method: "POST",
+            body: JSON.stringify({ active: false }),
+          })
+        );
         await refreshPatientData(activeVisit._id);
         setStatusMessage("Call ended.");
       }
@@ -340,6 +402,7 @@ export default function PatientPortal({ patient: initialPatient }) {
     const formData = new FormData();
     formData.append("audio", blob, "patient-chunk.webm");
     formData.append("speaker", "Patient");
+    formData.append("role", "patient");
     formData.append("languageCode", "unknown");
     formData.append("targetLanguage", targetLanguage);
     formData.append("mode", subtitleMode);
@@ -368,9 +431,21 @@ export default function PatientPortal({ patient: initialPatient }) {
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       recordStreamRef.current = stream;
-      const recorder = new MediaRecorder(stream);
+
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((t) =>
+        MediaRecorder.isTypeSupported(t)
+      );
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
 
       recorder.ondataavailable = (event) => {
@@ -391,6 +466,7 @@ export default function PatientPortal({ patient: initialPatient }) {
     if (!activeVisit?._id) return;
     try {
       const token =
+        localStorage.getItem("convo_assistant_final_token") ||
         localStorage.getItem("token") ||
         localStorage.getItem("authToken") ||
         localStorage.getItem("patientToken") ||
@@ -417,6 +493,7 @@ export default function PatientPortal({ patient: initialPatient }) {
   async function handleDownloadArchive() {
     try {
       const token =
+        localStorage.getItem("convo_assistant_final_token") ||
         localStorage.getItem("token") ||
         localStorage.getItem("authToken") ||
         localStorage.getItem("patientToken") ||
@@ -457,12 +534,16 @@ export default function PatientPortal({ patient: initialPatient }) {
   }
 
   function renderSubtitleLine(sub) {
-    if (subtitleMode === "english") return sub.englishText || sub.originalText;
-    if (subtitleMode === "target_lang") return sub.translatedText || sub.originalText;
-    if (sub.translatedText && sub.translatedText !== sub.originalText) {
-      return `${sub.originalText}  —  ${sub.translatedText}`;
+    const orig = stripSpeakerPrefix(sub.originalText);
+    const eng = stripSpeakerPrefix(sub.englishText);
+    const trans = stripSpeakerPrefix(sub.translatedText);
+
+    if (subtitleMode === "english") return eng || orig;
+    if (subtitleMode === "target_lang") return trans || orig;
+    if (trans && trans !== orig) {
+      return `${orig}  —  ${trans}`;
     }
-    return sub.originalText;
+    return orig;
   }
 
   return (

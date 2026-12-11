@@ -27,11 +27,44 @@ export const SUPPORTED_LANGUAGES = [
 ];
 
 export const LATENCY_SLA_MS = 90000;
+const MAX_TRANSLATE_CHUNK_CHARS = 950;
 
 export function normalizeSpeakerRole(speaker = "", portalRole = "") {
   const raw = String(speaker || portalRole || "").trim().toLowerCase();
   if (raw === "patient") return "Patient";
   return "Doctor";
+}
+
+function chunkTextForTranslation(text, maxLen = MAX_TRANSLATE_CHUNK_CHARS) {
+  const clean = String(text || "").trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+
+  const chunks = [];
+  const lines = clean.split(/\r?\n/);
+  let current = "";
+
+  for (const line of lines) {
+    const candidate = current ? `${current}\n${line}` : line;
+    if (candidate.length <= maxLen) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      chunks.push(current);
+      current = "";
+    }
+    if (line.length <= maxLen) {
+      current = line;
+    } else {
+      for (let i = 0; i < line.length; i += maxLen) {
+        chunks.push(line.slice(i, i + maxLen));
+      }
+    }
+  }
+
+  if (current) chunks.push(current);
+  return chunks;
 }
 
 export class SubtitleStreamPlugin {
@@ -86,13 +119,11 @@ export class AiService {
     const p = (soapDraft.plan || "").trim();
     const flags = Array.isArray(soapDraft.verifyFlags) ? soapDraft.verifyFlags : [];
 
-    // 1. Section completeness (30 pts)
     if (s.length > 10) score += 8;
     if (o.length > 10) score += 7;
     if (a.length > 10) score += 8;
     if (p.length > 10) score += 7;
 
-    // 2. Grounding to transcript & patient record (40 pts)
     const lowerTranscript = (transcript || "").toLowerCase();
     const hasTranscriptGrounding =
       lowerTranscript.length > 0 &&
@@ -116,14 +147,12 @@ export class AiService {
       score += 5;
     }
 
-    // 3. Explicit uncertainty & verification flags for R6 (20 pts)
     const hasUncertaintyMarker =
       flags.length > 0 ||
       /\[verify:/i.test(combinedNote) ||
       /uncertain|unclear|not stated|confirm/i.test(combinedNote);
     if (hasUncertaintyMarker) score += 20;
 
-    // 4. Fallback penalty cap (10 pts)
     if (!fallbackUsed) {
       score += 10;
     } else {
@@ -141,7 +170,11 @@ export class AiService {
     if (!clean) {
       flags.push("[VERIFY: No consented speech transcript captured; verify all details directly]");
     }
-    if (/\b(maybe|perhaps|not sure|unsure|i think|around|about|sometimes|kind of|sort of)\b/i.test(lower)) {
+    if (
+      /\b(maybe|perhaps|not sure|unsure|i think|around|about|sometimes|kind of|sort of)\b/i.test(
+        lower
+      )
+    ) {
       flags.push("[VERIFY: Uncertain or approximate phrasing detected in visit speech]");
     }
     if (!/\b(bp|blood pressure|hr|heart rate|temp|temperature|spo2|vitals|exam)\b/i.test(lower)) {
@@ -216,31 +249,40 @@ export class AiService {
       return clean;
     }
 
-    try {
-      const res = await fetch("https://api.sarvam.ai/translate", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "api-subscription-key": apiKey,
-        },
-        body: JSON.stringify({
-          input: clean.slice(0, 1950),
-          source_language_code: apiSource,
-          target_language_code: resolvedTarget,
-          model: "mayura:v1",
-          mode: "codemix",
-        }),
-      });
-      if (!res.ok) return clean;
-      const json = await res.json();
-      return (
-        String(
-          json.translated_text ?? json.translation ?? json.output ?? clean
-        ).trim() || clean
-      );
-    } catch {
-      return clean;
+    const chunks = chunkTextForTranslation(clean);
+    const translatedChunks = [];
+
+    for (const chunk of chunks) {
+      try {
+        const res = await fetch("https://api.sarvam.ai/translate", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "api-subscription-key": apiKey,
+          },
+          body: JSON.stringify({
+            input: chunk,
+            source_language_code: apiSource,
+            target_language_code: resolvedTarget,
+            model: "mayura:v1",
+            mode: "codemix",
+          }),
+        });
+        if (!res.ok) {
+          translatedChunks.push(chunk);
+          continue;
+        }
+        const json = await res.json();
+        const out = String(
+          json.translated_text ?? json.translation ?? json.output ?? chunk
+        ).trim();
+        translatedChunks.push(out || chunk);
+      } catch {
+        translatedChunks.push(chunk);
+      }
     }
+
+    return translatedChunks.join("\n").trim() || clean;
   }
 
   async normalizeToEnglish({ text = "", detectedLanguage = "unknown" }) {
@@ -279,7 +321,6 @@ export class AiService {
         mode: "codemix",
       });
     } catch {
-      // R11 resilience fallback when STT service is unavailable or unconfigured
       sttResult = {
         transcript: `[Audio chunk captured from ${normalizedSpeaker} via fallback path; verify speech manually]`,
         detectedLanguage: "unknown",
@@ -579,7 +620,7 @@ export class CallSession extends EventEmitter {
     this.metadata = metadata || {};
     this.aiService = aiService;
 
-    this.status = "created"; // created | active | ended
+    this.status = "created";
     this.createdAt = Date.now();
     this.updatedAt = this.createdAt;
     this.endedAt = null;
@@ -603,7 +644,6 @@ export class CallSession extends EventEmitter {
     return this;
   }
 
-  // Zero-storage purge on consent revoke while keeping an active call session intact
   purgeSensitiveData(reason = "consent_revoked") {
     this.subtitles = [];
     this.dialogues = [];
