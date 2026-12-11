@@ -160,6 +160,32 @@ export default function DoctorWorkspace({ doctor }) {
     setInVoiceCall(false);
   }, []);
 
+  const sendDoctorSignal = useCallback(async (visitId, type, payload = null) => {
+    try {
+      return await apiRequest(`/visits/${visitId}/signal`, {
+        method: "POST",
+        body: JSON.stringify({ type, payload, role: "doctor" }),
+      });
+    } catch {
+      if (type === "offer") {
+        return apiRequest(`/visits/${visitId}/call/start`, {
+          method: "POST",
+          body: JSON.stringify({ offer: payload }),
+        });
+      }
+      if (type === "hangup") {
+        return apiRequest(`/visits/${visitId}/call/hangup`, { method: "POST" });
+      }
+      if (type === "ice-candidate") {
+        return apiRequest(`/visits/${visitId}/call/ice`, {
+          method: "POST",
+          body: JSON.stringify({ candidate: payload, role: "doctor" }),
+        });
+      }
+      return null;
+    }
+  }, []);
+
   function formatDialoguesFromTurns(turns = []) {
     return (turns || [])
       .filter((t) => t && (t.englishText || t.originalText))
@@ -413,6 +439,7 @@ export default function DoctorWorkspace({ doctor }) {
 
   async function connectImmediateVoiceCall() {
     if (!activeVisit) return null;
+    const visitId = activeVisit._id;
     teardownLocalMediaAndPeer();
 
     const localStream = await navigator.mediaDevices.getUserMedia({
@@ -447,10 +474,7 @@ export default function DoctorWorkspace({ doctor }) {
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
-        apiRequest(`/visits/${activeVisit._id}/call/ice`, {
-          method: "POST",
-          body: JSON.stringify({ candidate: event.candidate }),
-        }).catch(() => {});
+        sendDoctorSignal(visitId, "ice-candidate", event.candidate).catch(() => {});
       }
     };
 
@@ -463,22 +487,18 @@ export default function DoctorWorkspace({ doctor }) {
     const offer = await pc.createOffer({ offerToReceiveAudio: true });
     await pc.setLocalDescription(offer);
 
-    const res = await apiRequest(`/visits/${activeVisit._id}/call/start`, {
-      method: "POST",
-      body: JSON.stringify({ offer: pc.localDescription || offer }),
-    });
+    const res = await sendDoctorSignal(visitId, "offer", pc.localDescription || offer);
     setInVoiceCall(true);
-    return res.visit;
+    return res?.visit || null;
   }
 
   async function cutCallForBothPortals() {
     if (!activeVisit) return null;
+    const visitId = activeVisit._id;
     stopRecordingStream();
     teardownLocalMediaAndPeer();
-    const res = await apiRequest(`/visits/${activeVisit._id}/call/hangup`, {
-      method: "POST",
-    });
-    return res.visit;
+    const res = await sendDoctorSignal(visitId, "hangup", null);
+    return res?.visit || null;
   }
 
   async function handleToggleCall() {
@@ -758,7 +778,7 @@ export default function DoctorWorkspace({ doctor }) {
                 onClick={() => syncVisitState(v)}
               >
                 <div className="visit-item-top">
-                  <strong>{v.patientId?.name || "Patient"}</strong>
+                  <strong>{v.patientId?.name || v.patientName || "Patient"}</strong>
                   <span className={`badge badge-${v.status.toLowerCase()}`}>{v.status}</span>
                 </div>
                 <div className="visit-item-sub">
@@ -786,7 +806,8 @@ export default function DoctorWorkspace({ doctor }) {
               <div className="visit-header">
                 <div>
                   <h2>
-                    {activeVisit.patientId?.name} ({activeVisit.patientId?.patientCode})
+                    {activeVisit.patientId?.name || activeVisit.patientName} (
+                    {activeVisit.patientId?.patientCode || "PT"})
                   </h2>
                   <p className="muted">
                     {activeVisit.visitType} · Autonomous Language Detection · Doctor:{" "}

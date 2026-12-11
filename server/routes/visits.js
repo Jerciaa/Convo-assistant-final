@@ -12,6 +12,34 @@ const upload = multer({
   limits: { fileSize: 15 * 1024 * 1024 },
 });
 
+const ALLOWED_LOGIN_PATIENTS = [
+  {
+    name: "Meera Krishnan",
+    email: "meera.krishnan@patient.demo",
+    language: "ta-IN",
+  },
+  {
+    name: "Rahul Sharma",
+    email: "rahul.sharma@patient.demo",
+    language: "hi-IN",
+  },
+  {
+    name: "Arjun Menon",
+    email: "arjun.menon@patient.demo",
+    language: "ml-IN",
+  },
+];
+
+function isAllowedLoginPatient(patient) {
+  const name = String(patient?.name || "").trim().toLowerCase();
+  const email = String(patient?.email || "").trim().toLowerCase();
+  return ALLOWED_LOGIN_PATIENTS.some(
+    (allowed) =>
+      allowed.name.toLowerCase() === name ||
+      (email && allowed.email.toLowerCase() === email)
+  );
+}
+
 function isValidObjectId(id) {
   return typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
 }
@@ -59,6 +87,90 @@ function hasDualConsent(visit) {
   );
 }
 
+function serializeVisitForClient(visitDoc) {
+  const v =
+    visitDoc && typeof visitDoc.toObject === "function"
+      ? visitDoc.toObject()
+      : { ...(visitDoc || {}) };
+
+  const sig = v.signaling || { offer: null, answer: null, iceCandidates: [] };
+  const iceList = Array.isArray(sig.iceCandidates) ? sig.iceCandidates : [];
+
+  const doctorIceCandidates = iceList
+    .filter((item) => String(item?.role || "").toLowerCase() === "doctor")
+    .map((item) => item.candidate)
+    .filter(Boolean);
+
+  const patientIceCandidates = iceList
+    .filter((item) => String(item?.role || "").toLowerCase() === "patient")
+    .map((item) => item.candidate)
+    .filter(Boolean);
+
+  return {
+    ...v,
+    callActive: Boolean(v.callActive),
+    webrtcOffer: sig.offer || null,
+    webrtcAnswer: sig.answer || null,
+    doctorIceCandidates,
+    patientIceCandidates,
+  };
+}
+
+async function handleSignalingAction(visit, { type, payload, role = "doctor", actorId = "" }) {
+  const normalizedType = String(type || "").trim().toLowerCase();
+  const callId = getCallIdForVisit(visit);
+
+  visit.signaling = visit.signaling || { offer: null, answer: null, iceCandidates: [] };
+
+  if (normalizedType === "offer") {
+    visit.signaling.offer = payload;
+    visit.callActive = true;
+    callSessionManager.getOrCreateSession({
+      sessionId: `sess_${String(visit._id)}`,
+      callId,
+      visitType: visit.visitType,
+      targetLanguage: visit.targetLanguage || "en-IN",
+      metadata: { visitId: String(visit._id) },
+    });
+  } else if (normalizedType === "answer") {
+    visit.signaling.answer = payload;
+    visit.callActive = true;
+  } else if (normalizedType === "ice-candidate" || normalizedType === "candidate") {
+    if (payload) {
+      visit.signaling.iceCandidates.push({
+        role,
+        candidate: payload,
+        createdAt: new Date(),
+      });
+    }
+  } else if (normalizedType === "hangup" || normalizedType === "end") {
+    visit.callActive = false;
+    const session = callSessionManager.getSessionByCallId(callId);
+    if (session) {
+      callSessionManager.endSession(session.sessionId, "call_hangup");
+    }
+    if (visit.status === "IN_PROGRESS") {
+      visit.status = "PENDING_REVIEW";
+    }
+  } else {
+    const err = new Error(`Unsupported signaling type: ${type}`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  await visit.save();
+
+  await writeAuditLog({
+    visit,
+    actorId,
+    actorRole: role === "patient" ? "patient" : "doctor",
+    action: `WEBRTC_${normalizedType.toUpperCase()}`,
+    details: `Signaling event ${normalizedType} from ${role}`,
+  });
+
+  return visit;
+}
+
 // List visits for doctor workspace
 router.get("/", async (req, res, next) => {
   try {
@@ -71,7 +183,7 @@ router.get("/", async (req, res, next) => {
     }
 
     const visits = await Visit.find(filter).sort({ updatedAt: -1 }).limit(100).lean();
-    res.json({ visits });
+    res.json({ visits: visits.map(serializeVisitForClient) });
   } catch (err) {
     next(err);
   }
@@ -80,7 +192,8 @@ router.get("/", async (req, res, next) => {
 // Must stay BEFORE router.get("/:id", ...) so "patients" is never cast as a Visit ObjectId
 router.get("/patients", async (_req, res, next) => {
   try {
-    const patients = await Patient.find({}).sort({ name: 1 }).limit(200).lean();
+    const allPatients = await Patient.find({}).sort({ name: 1 }).limit(200).lean();
+    const patients = allPatients.filter(isAllowedLoginPatient);
     res.json({ patients });
   } catch (err) {
     next(err);
@@ -207,7 +320,7 @@ router.get("/:id", async (req, res, next) => {
 
     const session = callSessionManager.getSessionByCallId(getCallIdForVisit(visit));
     res.json({
-      visit,
+      visit: serializeVisitForClient(visit),
       liveSession: session ? session.getSnapshot() : null,
     });
   } catch (err) {
@@ -231,6 +344,10 @@ router.post("/", async (req, res, next) => {
       patientId && isValidObjectId(String(patientId))
         ? await Patient.findById(patientId).lean()
         : null;
+
+    if (patient && !isAllowedLoginPatient(patient)) {
+      return res.status(403).json({ error: "Patient is not in allowed demo portal list" });
+    }
 
     const consentStatus =
       doctorConsent === "GRANTED" && patientConsent === "GRANTED"
@@ -273,7 +390,7 @@ router.post("/", async (req, res, next) => {
     });
 
     res.status(201).json({
-      visit,
+      visit: serializeVisitForClient(visit),
       session: session.getSnapshot(),
     });
   } catch (err) {
@@ -294,57 +411,81 @@ router.post("/:id/signal", async (req, res, next) => {
     }
 
     const { type, payload, role = "doctor", actorId = "" } = req.body || {};
-    const normalizedType = String(type || "").trim().toLowerCase();
+    await handleSignalingAction(visit, { type, payload, role, actorId });
     const callId = getCallIdForVisit(visit);
-
-    visit.signaling = visit.signaling || { offer: null, answer: null, iceCandidates: [] };
-
-    if (normalizedType === "offer") {
-      visit.signaling.offer = payload;
-      callSessionManager.getOrCreateSession({
-        sessionId: `sess_${String(visit._id)}`,
-        callId,
-        visitType: visit.visitType,
-        targetLanguage: visit.targetLanguage || "en-IN",
-        metadata: { visitId: String(visit._id) },
-      });
-    } else if (normalizedType === "answer") {
-      visit.signaling.answer = payload;
-    } else if (normalizedType === "ice-candidate" || normalizedType === "candidate") {
-      if (payload) {
-        visit.signaling.iceCandidates.push({
-          role,
-          candidate: payload,
-          createdAt: new Date(),
-        });
-      }
-    } else if (normalizedType === "hangup" || normalizedType === "end") {
-      const session = callSessionManager.getSessionByCallId(callId);
-      if (session) {
-        callSessionManager.endSession(session.sessionId, "call_hangup");
-      }
-      if (visit.status === "IN_PROGRESS") {
-        visit.status = "PENDING_REVIEW";
-      }
-    } else {
-      return res.status(400).json({ error: `Unsupported signaling type: ${type}` });
-    }
-
-    await visit.save();
-
-    await writeAuditLog({
-      visit,
-      actorId,
-      actorRole: role === "patient" ? "patient" : "doctor",
-      action: `WEBRTC_${normalizedType.toUpperCase()}`,
-      details: `Signaling event ${normalizedType} from ${role}`,
-    });
 
     res.json({
       ok: true,
       callId,
       signaling: visit.signaling,
+      visit: serializeVisitForClient(visit),
     });
+  } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+    next(err);
+  }
+});
+
+// Doctor call start / hangup / ice endpoints (compatible with /signal)
+router.post("/:id/call/start", async (req, res, next) => {
+  try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+    const visit = await Visit.findById(req.params.id);
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+    await handleSignalingAction(visit, {
+      type: "offer",
+      payload: req.body?.offer || req.body?.payload || null,
+      role: "doctor",
+      actorId: req.body?.actorId || "",
+    });
+    res.json({ ok: true, visit: serializeVisitForClient(visit) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/:id/call/hangup", async (req, res, next) => {
+  try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+    const visit = await Visit.findById(req.params.id);
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+    await handleSignalingAction(visit, {
+      type: "hangup",
+      role: "doctor",
+      actorId: req.body?.actorId || "",
+    });
+    res.json({ ok: true, visit: serializeVisitForClient(visit) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/:id/call/ice", async (req, res, next) => {
+  try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+    const visit = await Visit.findById(req.params.id);
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+    await handleSignalingAction(visit, {
+      type: "ice-candidate",
+      payload: req.body?.candidate || req.body?.payload || null,
+      role: req.body?.role || "doctor",
+      actorId: req.body?.actorId || "",
+    });
+    res.json({ ok: true, visit: serializeVisitForClient(visit) });
   } catch (err) {
     next(err);
   }
@@ -418,7 +559,7 @@ router.patch("/:id/consent", async (req, res, next) => {
       });
     }
 
-    res.json({ visit });
+    res.json({ visit: serializeVisitForClient(visit) });
   } catch (err) {
     next(err);
   }
@@ -501,6 +642,7 @@ router.post("/:id/audio-chunk", upload.single("audio"), async (req, res, next) =
       ok: true,
       ...chunkResult,
       session: session.getSnapshot(),
+      visit: serializeVisitForClient(visit),
     });
   } catch (err) {
     next(err);
@@ -580,7 +722,7 @@ router.post("/:id/generate-soap", async (req, res, next) => {
     });
 
     res.json({
-      visit,
+      visit: serializeVisitForClient(visit),
       note: noteResult,
     });
   } catch (err) {
@@ -630,7 +772,7 @@ router.patch("/:id/soap", async (req, res, next) => {
       details: approve ? "Doctor approved SOAP note" : "Doctor updated SOAP draft",
     });
 
-    res.json({ visit });
+    res.json({ visit: serializeVisitForClient(visit) });
   } catch (err) {
     next(err);
   }

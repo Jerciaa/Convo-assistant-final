@@ -125,6 +125,34 @@ export default function PatientPortal({ patient: initialPatient }) {
     setInVoiceCall(false);
   }, []);
 
+  const sendPatientSignal = useCallback(async (visitId, type, payload = null) => {
+    try {
+      return await apiRequest(`/visits/${visitId}/signal`, {
+        method: "POST",
+        body: JSON.stringify({ type, payload, role: "patient" }),
+      });
+    } catch {
+      if (type === "answer") {
+        return apiRequest(`/patient-portal/visits/${visitId}/call/answer`, {
+          method: "POST",
+          body: JSON.stringify({ answer: payload }),
+        });
+      }
+      if (type === "ice-candidate") {
+        return apiRequest(`/patient-portal/visits/${visitId}/call/ice`, {
+          method: "POST",
+          body: JSON.stringify({ candidate: payload, role: "patient" }),
+        });
+      }
+      if (type === "hangup") {
+        return apiRequest(`/patient-portal/visits/${visitId}/call/end`, {
+          method: "POST",
+        });
+      }
+      return null;
+    }
+  }, []);
+
   const activeVisit =
     visits.find((v) => String(v._id) === String(selectedVisitId)) || visits[0] || null;
 
@@ -151,12 +179,9 @@ export default function PatientPortal({ patient: initialPatient }) {
       await flushQueuedIceCandidates(pc);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      await apiRequest(`/patient-portal/visits/${visitId}/call/answer`, {
-        method: "POST",
-        body: JSON.stringify({ answer: pc.localDescription || answer }),
-      });
+      await sendPatientSignal(visitId, "answer", pc.localDescription || answer);
     },
-    [flushQueuedIceCandidates]
+    [flushQueuedIceCandidates, sendPatientSignal]
   );
 
   const refreshPatientData = useCallback(
@@ -314,6 +339,7 @@ export default function PatientPortal({ patient: initialPatient }) {
 
   async function connectPatientVoiceCall() {
     if (!activeVisit) return;
+    const visitId = activeVisit._id;
     teardownCallMedia();
 
     const localStream = await navigator.mediaDevices.getUserMedia({
@@ -348,11 +374,8 @@ export default function PatientPortal({ patient: initialPatient }) {
     };
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && activeVisit?._id) {
-        apiRequest(`/patient-portal/visits/${activeVisit._id}/call/ice`, {
-          method: "POST",
-          body: JSON.stringify({ candidate: event.candidate }),
-        }).catch(() => {});
+      if (event.candidate) {
+        sendPatientSignal(visitId, "ice-candidate", event.candidate).catch(() => {});
       }
     };
 
@@ -363,21 +386,16 @@ export default function PatientPortal({ patient: initialPatient }) {
     }
 
     if (activeVisit.webrtcOffer) {
-      await applyRemoteOfferIfNeeded(pc, activeVisit._id, activeVisit.webrtcOffer);
+      await applyRemoteOfferIfNeeded(pc, visitId, activeVisit.webrtcOffer);
       const existingCandidates = activeVisit.doctorIceCandidates || [];
       appliedCandidateCountRef.current = existingCandidates.length;
       for (const cand of existingCandidates) {
         await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
       }
-    } else {
-      await apiRequest(`/patient-portal/visits/${activeVisit._id}/call/toggle`, {
-        method: "POST",
-        body: JSON.stringify({ active: true }),
-      });
     }
 
     setInVoiceCall(true);
-    await refreshPatientData(activeVisit._id);
+    await refreshPatientData(visitId);
   }
 
   async function handleToggleCall() {
@@ -393,14 +411,7 @@ export default function PatientPortal({ patient: initialPatient }) {
       } else {
         stopRecordingStream();
         teardownCallMedia();
-        await apiRequest(`/patient-portal/visits/${activeVisit._id}/call/end`, {
-          method: "POST",
-        }).catch(() =>
-          apiRequest(`/patient-portal/visits/${activeVisit._id}/call/toggle`, {
-            method: "POST",
-            body: JSON.stringify({ active: false }),
-          })
-        );
+        await sendPatientSignal(activeVisit._id, "hangup", null);
         await refreshPatientData(activeVisit._id);
         setStatusMessage("Call ended.");
       }
