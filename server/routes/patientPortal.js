@@ -192,14 +192,51 @@ async function findMatchingPatient(req) {
   return null;
 }
 
-async function populateVisitRefs(queryOrDoc) {
-  if (!queryOrDoc) return queryOrDoc;
-  if (typeof queryOrDoc.populate === "function") {
-    return queryOrDoc
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .populate("doctorId", "name email specialty language");
+async function loadPopulatedVisitLean(visitId) {
+  if (!isValidObjectId(String(visitId))) return null;
+  let doc = await Visit.findById(visitId)
+    .populate("patientId", "name email patientCode language availabilityStatus")
+    .lean();
+  if (!doc) return null;
+
+  if (doc.doctorId && isValidObjectId(String(doc.doctorId))) {
+    const doctorDoc = await Doctor.findById(doc.doctorId)
+      .select("name email specialty language")
+      .lean();
+    if (doctorDoc) {
+      doc = { ...doc, doctorId: doctorDoc };
+    }
   }
-  return queryOrDoc;
+  return doc;
+}
+
+async function loadPopulatedVisitsLean(filter, limit = 50) {
+  let docs = await Visit.find(filter)
+    .populate("patientId", "name email patientCode language availabilityStatus")
+    .sort({ updatedAt: -1 })
+    .limit(limit)
+    .lean();
+
+  const doctorIds = Array.from(
+    new Set(
+      docs
+        .map((d) => (d?.doctorId && isValidObjectId(String(d.doctorId)) ? String(d.doctorId) : ""))
+        .filter(Boolean)
+    )
+  );
+
+  if (doctorIds.length > 0) {
+    const doctors = await Doctor.find({ _id: { $in: doctorIds } })
+      .select("name email specialty language")
+      .lean();
+    const doctorMap = new Map(doctors.map((doc) => [String(doc._id), doc]));
+    docs = docs.map((d) => {
+      const key = d?.doctorId ? String(d.doctorId) : "";
+      return doctorMap.has(key) ? { ...d, doctorId: doctorMap.get(key) } : d;
+    });
+  }
+
+  return docs;
 }
 
 function derivePatientCallStatus(v, callActive) {
@@ -362,9 +399,7 @@ router.get("/visits", async (req, res, next) => {
       return res.json({ visits: [] });
     }
 
-    const visits = await populateVisitRefs(
-      Visit.find({ $or: orClauses }).sort({ updatedAt: -1 }).limit(50)
-    ).lean();
+    const visits = await loadPopulatedVisitsLean({ $or: orClauses }, 50);
     res.json({ visits: visits.map(serializePatientVisit) });
   } catch (err) {
     next(err);
@@ -466,7 +501,7 @@ router.get("/visits/:visitId", async (req, res, next) => {
       return res.status(400).json({ error: "Invalid visit ID" });
     }
 
-    const visit = await populateVisitRefs(Visit.findById(req.params.visitId)).lean();
+    const visit = await loadPopulatedVisitLean(req.params.visitId);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
     }
@@ -549,7 +584,7 @@ router.post("/visits/:visitId/consent/grant", async (req, res, next) => {
       return res.status(404).json({ error: "Visit not found" });
     }
     await applyPatientConsentChange(visit, "GRANTED", req.body?.actorId || "");
-    const populated = await populateVisitRefs(Visit.findById(visit._id)).lean();
+    const populated = await loadPopulatedVisitLean(visit._id);
     res.json({ visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
@@ -566,7 +601,7 @@ router.post("/visits/:visitId/consent/revoke", async (req, res, next) => {
       return res.status(404).json({ error: "Visit not found" });
     }
     await applyPatientConsentChange(visit, "REVOKED", req.body?.actorId || "");
-    const populated = await populateVisitRefs(Visit.findById(visit._id)).lean();
+    const populated = await loadPopulatedVisitLean(visit._id);
     res.json({ visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
@@ -594,7 +629,7 @@ router.post("/visits/:visitId/consent", async (req, res, next) => {
     }
 
     await applyPatientConsentChange(visit, nextConsent, req.body?.actorId || "");
-    const populated = await populateVisitRefs(Visit.findById(visit._id)).lean();
+    const populated = await loadPopulatedVisitLean(visit._id);
 
     res.json({
       visitId: visit._id,
@@ -666,7 +701,7 @@ router.post("/visits/:visitId/signal", async (req, res, next) => {
 
     const { type, payload, actorId = "" } = req.body || {};
     await handlePatientSignaling(visit, { type, payload, actorId });
-    const populated = await populateVisitRefs(Visit.findById(visit._id)).lean();
+    const populated = await loadPopulatedVisitLean(visit._id);
 
     res.json({
       ok: true,
@@ -695,7 +730,7 @@ router.post("/visits/:visitId/call/answer", async (req, res, next) => {
       payload: req.body?.answer || req.body?.payload || null,
       actorId: req.body?.actorId || "",
     });
-    const populated = await populateVisitRefs(Visit.findById(visit._id)).lean();
+    const populated = await loadPopulatedVisitLean(visit._id);
     res.json({ ok: true, visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
@@ -716,7 +751,7 @@ router.post("/visits/:visitId/call/ice", async (req, res, next) => {
       payload: req.body?.candidate || req.body?.payload || null,
       actorId: req.body?.actorId || "",
     });
-    const populated = await populateVisitRefs(Visit.findById(visit._id)).lean();
+    const populated = await loadPopulatedVisitLean(visit._id);
     res.json({ ok: true, visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
@@ -736,7 +771,7 @@ router.post("/visits/:visitId/call/end", async (req, res, next) => {
       type: "hangup",
       actorId: req.body?.actorId || "",
     });
-    const populated = await populateVisitRefs(Visit.findById(visit._id)).lean();
+    const populated = await loadPopulatedVisitLean(visit._id);
     res.json({ ok: true, visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
@@ -822,7 +857,7 @@ router.post("/visits/:visitId/audio-chunk", upload.single("audio"), async (req, 
     }
 
     await visit.save();
-    const populated = await populateVisitRefs(Visit.findById(visit._id)).lean();
+    const populated = await loadPopulatedVisitLean(visit._id);
 
     await writePatientAudit({
       visit: populated,
@@ -848,10 +883,7 @@ router.get("/visits/:visitId/summary/download", async (req, res, next) => {
     if (!isValidObjectId(req.params.visitId)) {
       return res.status(400).json({ error: "Invalid visit ID" });
     }
-    const visit = await Visit.findById(req.params.visitId)
-      .populate("patientId", "name patientCode")
-      .populate("doctorId", "name")
-      .lean();
+    const visit = await loadPopulatedVisitLean(req.params.visitId);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
     }
