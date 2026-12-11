@@ -1,18 +1,36 @@
+const PRIMARY_TOKEN_KEY = "convo_assistant_final_token";
 const TOKEN_KEYS = [
-  "convo_assistant_final_token",
+  PRIMARY_TOKEN_KEY,
   "token",
   "authToken",
   "doctorToken",
   "patientToken",
 ];
 
-function getStoredToken() {
+export function getToken() {
   if (typeof window === "undefined" || !window.localStorage) return "";
   for (const key of TOKEN_KEYS) {
     const val = window.localStorage.getItem(key);
     if (val) return val;
   }
   return "";
+}
+
+export function setToken(token) {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  if (!token) {
+    clearToken();
+    return;
+  }
+  window.localStorage.setItem(PRIMARY_TOKEN_KEY, token);
+  window.localStorage.setItem("token", token);
+}
+
+export function clearToken() {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  for (const key of TOKEN_KEYS) {
+    window.localStorage.removeItem(key);
+  }
 }
 
 function buildApiUrl(path) {
@@ -32,7 +50,7 @@ export async function apiRequest(path, options = {}) {
   const url = method === "GET" ? appendCacheBuster(rawUrl) : rawUrl;
 
   const headers = new Headers(options.headers || {});
-  const token = getStoredToken();
+  const token = getToken();
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }
@@ -78,7 +96,7 @@ export async function downloadPatientSoapArchive(patientId, patientCode = "patie
     throw new Error("Missing patient ID for SOAP archive download");
   }
 
-  const token = getStoredToken();
+  const token = getToken();
   const headers = new Headers();
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
