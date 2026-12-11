@@ -1,591 +1,767 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiRequest } from "../api";
 
 const ROLE_FILTERS = ["ALL", "doctor", "patient", "system"];
 
-function formatTimestamp(value) {
+function formatTime(value) {
   if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString([], {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-function getBadgeTone(action = "", consentStatus = "") {
-  const upper = String(action).toUpperCase();
-  if (upper.includes("REVOKED") || upper.includes("PURGED") || consentStatus === "REVOKED") {
-    return "bg-rose-500/15 text-rose-300 border-rose-500/30";
+function getConsentPill(status = "PENDING") {
+  switch (String(status).toUpperCase()) {
+    case "GRANTED":
+      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
+    case "REVOKED":
+      return "bg-rose-500/15 text-rose-300 border-rose-500/30";
+    default:
+      return "bg-amber-500/15 text-amber-300 border-amber-500/30";
   }
-  if (upper.includes("APPROVED") || upper.includes("GRANTED")) {
-    return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
+}
+
+function getVisitStatusPill(status = "") {
+  switch (String(status).toUpperCase()) {
+    case "APPROVED":
+      return "bg-indigo-500/15 text-indigo-300 border-indigo-500/30";
+    case "PENDING_REVIEW":
+      return "bg-sky-500/15 text-sky-300 border-sky-500/30";
+    case "IN_PROGRESS":
+      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
+    default:
+      return "bg-slate-700/40 text-slate-300 border-slate-600/40";
   }
-  if (upper.includes("SOAP") || upper.includes("AUDIO")) {
-    return "bg-sky-500/15 text-sky-300 border-sky-500/30";
-  }
-  return "bg-slate-500/15 text-slate-300 border-slate-500/30";
 }
 
 export default function AdminAuditPage({ onOpenVisit }) {
-  const [activeTab, setActiveTab] = useState("overview"); // "overview" | "audit" | "privacy"
   const [overview, setOverview] = useState(null);
+  const [visits, setVisits] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [autoRefresh, setAutoRefresh] = useState(false);
+  const [selectedVisitId, setSelectedVisitId] = useState("");
+  const [selectedVisitDetail, setSelectedVisitDetail] = useState(null);
+  const [liveFeed, setLiveFeed] = useState([]);
 
-  // Interactive filter states
-  const [searchQuery, setSearchQuery] = useState("");
+  const [inspectorTab, setInspectorTab] = useState("audit"); // "audit" | "soap" | "consent" | "stream"
+  const [visitSearch, setVisitSearch] = useState("");
+  const [consentFilter, setConsentFilter] = useState("ALL");
   const [roleFilter, setRoleFilter] = useState("ALL");
   const [actionFilter, setActionFilter] = useState("ALL");
-  const [visitIdFilter, setVisitIdFilter] = useState("");
-  const [expandedRowId, setExpandedRowId] = useState(null);
+  const [logSearch, setLogSearch] = useState("");
+  const [expandedLogKey, setExpandedLogKey] = useState(null);
 
-  const loadAdminData = useCallback(async () => {
+  const [loading, setLoading] = useState(true);
+  const [busyAction, setBusyAction] = useState("");
+  const [banner, setBanner] = useState(null); // { type: "ok" | "err", text: string }
+  const eventSourceRef = useRef(null);
+
+  const loadWorkspaceData = useCallback(async () => {
     try {
-      setError("");
-      const params = new URLSearchParams();
-      if (roleFilter !== "ALL") params.set("actorRole", roleFilter);
-      if (actionFilter !== "ALL") params.set("action", actionFilter);
-      if (visitIdFilter.trim()) params.set("visitId", visitIdFilter.trim());
-      if (searchQuery.trim()) params.set("q", searchQuery.trim());
-
-      const queryString = params.toString();
-      const [summaryRes, auditRes] = await Promise.all([
+      const [adminRes, visitsRes, auditRes] = await Promise.all([
         apiRequest("/admin"),
-        apiRequest(`/admin/audit${queryString ? `?${queryString}` : ""}`),
+        apiRequest("/visits"),
+        apiRequest("/admin/audit?limit=150"),
       ]);
 
-      setOverview(summaryRes || null);
-      setAuditLogs(Array.isArray(auditRes?.logs) ? auditRes.logs : Array.isArray(auditRes) ? auditRes : []);
+      setOverview(adminRes || null);
+
+      const visitList = Array.isArray(visitsRes?.visits)
+        ? visitsRes.visits
+        : Array.isArray(adminRes?.recentVisits)
+          ? adminRes.recentVisits
+          : [];
+      setVisits(visitList);
+
+      const logList = Array.isArray(auditRes?.logs)
+        ? auditRes.logs
+        : Array.isArray(auditRes)
+          ? auditRes
+          : [];
+      setAuditLogs(logList);
+
+      setSelectedVisitId((prev) => {
+        if (prev && visitList.some((v) => String(v._id) === String(prev))) return prev;
+        return visitList[0]?._id ? String(visitList[0]._id) : "";
+      });
     } catch (err) {
-      setError(err?.message || "Failed to load admin telemetry");
+      setBanner({ type: "err", text: err?.message || "Failed to load admin console" });
     } finally {
       setLoading(false);
     }
-  }, [roleFilter, actionFilter, visitIdFilter, searchQuery]);
+  }, []);
+
+  const loadSelectedVisit = useCallback(async (visitId) => {
+    if (!visitId) {
+      setSelectedVisitDetail(null);
+      return;
+    }
+    try {
+      const detail = await apiRequest(`/visits/${visitId}`);
+      setSelectedVisitDetail(detail || null);
+    } catch {
+      setSelectedVisitDetail(null);
+    }
+  }, []);
 
   useEffect(() => {
-    loadAdminData();
-  }, [loadAdminData]);
+    loadWorkspaceData();
+  }, [loadWorkspaceData]);
 
   useEffect(() => {
-    if (!autoRefresh) return undefined;
-    const timer = setInterval(() => {
-      loadAdminData();
-    }, 10000);
-    return () => clearInterval(timer);
-  }, [autoRefresh, loadAdminData]);
+    if (!selectedVisitId) return undefined;
+    loadSelectedVisit(selectedVisitId);
+  }, [selectedVisitId, loadSelectedVisit]);
+
+  // Live SSE attachment for selected visit
+  useEffect(() => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+    setLiveFeed([]);
+
+    if (!selectedVisitId) return undefined;
+
+    const es = new EventSource(`/api/visits/${selectedVisitId}/stream`);
+    eventSourceRef.current = es;
+
+    const pushFeed = (eventName, payload) => {
+      setLiveFeed((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          eventName,
+          at: new Date().toISOString(),
+          payload,
+        },
+        ...prev.slice(0, 49),
+      ]);
+    };
+
+    es.addEventListener("connected", (e) => {
+      try {
+        pushFeed("connected", JSON.parse(e.data));
+      } catch {}
+    });
+
+    es.addEventListener("subtitle", (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        pushFeed("subtitle", data);
+        loadSelectedVisit(selectedVisitId);
+      } catch {}
+    });
+
+    es.addEventListener("soapGenerated", (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        pushFeed("soapGenerated", data);
+        loadSelectedVisit(selectedVisitId);
+        loadWorkspaceData();
+      } catch {}
+    });
+
+    es.addEventListener("dataPurged", (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        pushFeed("dataPurged", data);
+        loadSelectedVisit(selectedVisitId);
+        loadWorkspaceData();
+      } catch {}
+    });
+
+    es.addEventListener("sessionEnded", (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        pushFeed("sessionEnded", data);
+        loadSelectedVisit(selectedVisitId);
+      } catch {}
+    });
+
+    return () => {
+      es.close();
+      eventSourceRef.current = null;
+    };
+  }, [selectedVisitId, loadSelectedVisit, loadWorkspaceData]);
 
   const analytics = overview?.analytics || overview || {};
-  const recentVisits = Array.isArray(overview?.recentVisits) ? overview.recentVisits : [];
+  const activeVisit = selectedVisitDetail?.visit || null;
+  const liveSession = selectedVisitDetail?.liveSession || null;
+
+  const filteredVisits = useMemo(() => {
+    const q = visitSearch.trim().toLowerCase();
+    return visits.filter((v) => {
+      if (consentFilter !== "ALL" && String(v.consentStatus) !== consentFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const text = [v.patientName, v.visitType, v.status, v.consentStatus, String(v._id)]
+        .join(" ")
+        .toLowerCase();
+      return text.includes(q);
+    });
+  }, [visits, visitSearch, consentFilter]);
+
+  const visitScopedLogs = useMemo(() => {
+    return auditLogs.filter((entry) => {
+      const entryVisitId = String(entry.visitId || entry.metadata?.visitIdString || "");
+      if (selectedVisitId && entryVisitId && entryVisitId !== String(selectedVisitId)) {
+        return false;
+      }
+      if (roleFilter !== "ALL" && entry.actorRole !== roleFilter) return false;
+      if (actionFilter !== "ALL" && entry.action !== actionFilter) return false;
+      if (!logSearch.trim()) return true;
+      const q = logSearch.trim().toLowerCase();
+      return [entry.action, entry.details, entry.actorId, entry.actorRole]
+        .join(" ")
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [auditLogs, selectedVisitId, roleFilter, actionFilter, logSearch]);
 
   const availableActions = useMemo(() => {
-    const set = new Set(auditLogs.map((item) => item.action).filter(Boolean));
+    const set = new Set(auditLogs.map((l) => l.action).filter(Boolean));
     return ["ALL", ...Array.from(set)];
   }, [auditLogs]);
 
-  const filteredLogs = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return auditLogs.filter((entry) => {
-      if (roleFilter !== "ALL" && entry.actorRole !== roleFilter) return false;
-      if (actionFilter !== "ALL" && entry.action !== actionFilter) return false;
-      if (visitIdFilter.trim()) {
-        const targetVisit = String(entry.visitId || entry.metadata?.visitIdString || "").toLowerCase();
-        if (!targetVisit.includes(visitIdFilter.trim().toLowerCase())) return false;
-      }
-      if (!q) return true;
-      const haystack = [
-        entry.action,
-        entry.details,
-        entry.patientName,
-        entry.actorId,
-        entry.actorRole,
-        String(entry.visitId || ""),
-      ]
-        .join(" ")
-        .toLowerCase();
-      return haystack.includes(q);
-    });
-  }, [auditLogs, roleFilter, actionFilter, visitIdFilter, searchQuery]);
-
-  const handleKpiClick = (preset) => {
-    setExpandedRowId(null);
-    if (preset === "all") {
-      setActionFilter("ALL");
-      setActiveTab("audit");
-    } else if (preset === "consent") {
-      setActionFilter("CONSENT_UPDATED");
-      setActiveTab("audit");
-    } else if (preset === "approved") {
-      setActionFilter("SOAP_APPROVED");
-      setActiveTab("audit");
-    } else if (preset === "revoked") {
-      setActionFilter("CONSENT_REVOKED_PURGED");
-      setActiveTab("audit");
+  const handleRevokeAndPurge = async () => {
+    if (!activeVisit?._id) return;
+    try {
+      setBusyAction("purge");
+      setBanner(null);
+      await apiRequest(`/visits/${activeVisit._id}/consent`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          doctorConsent: "REVOKED",
+          patientConsent: "REVOKED",
+          actorRole: "doctor",
+          actorId: "admin_console",
+        }),
+      });
+      setBanner({
+        type: "ok",
+        text: `Consent revoked and live/stored session data purged for ${activeVisit.patientName || "visit"}.`,
+      });
+      await Promise.all([loadSelectedVisit(activeVisit._id), loadWorkspaceData()]);
+    } catch (err) {
+      setBanner({ type: "err", text: err?.message || "Failed to purge consent data" });
+    } finally {
+      setBusyAction("");
     }
   };
 
-  const resetFilters = () => {
-    setSearchQuery("");
-    setRoleFilter("ALL");
-    setActionFilter("ALL");
-    setVisitIdFilter("");
+  const handleRegenerateSoap = async () => {
+    if (!activeVisit?._id) return;
+    try {
+      setBusyAction("soap");
+      setBanner(null);
+      await apiRequest(`/visits/${activeVisit._id}/generate-soap`, {
+        method: "POST",
+        body: JSON.stringify({ actorId: "admin_console" }),
+      });
+      setBanner({ type: "ok", text: "SOAP draft regenerated and scored." });
+      setInspectorTab("soap");
+      await Promise.all([loadSelectedVisit(activeVisit._id), loadWorkspaceData()]);
+    } catch (err) {
+      setBanner({ type: "err", text: err?.message || "SOAP generation failed" });
+    } finally {
+      setBusyAction("");
+    }
   };
 
-  const hasActiveFilters =
-    Boolean(searchQuery.trim()) ||
-    roleFilter !== "ALL" ||
-    actionFilter !== "ALL" ||
-    Boolean(visitIdFilter.trim());
-
-  const kpiCards = [
-    {
-      key: "all",
-      label: "Total Visits",
-      value: analytics.totalVisits ?? recentVisits.length ?? 0,
-      hint: "View all visit events",
-      accent: "border-slate-700 hover:border-slate-500",
-    },
-    {
-      key: "consent",
-      label: "Dual Consent",
-      value: analytics.dualConsentCount ?? 0,
-      hint: "Filter consent grants",
-      accent: "border-emerald-500/30 hover:border-emerald-400",
-    },
-    {
-      key: "approved",
-      label: "Approved SOAP",
-      value: analytics.approvedSoapCount ?? 0,
-      hint: "Filter signed notes",
-      accent: "border-sky-500/30 hover:border-sky-400",
-    },
-    {
-      key: "revoked",
-      label: "Purged / Revoked",
-      value: analytics.revokedConsentCount ?? analytics.zeroStoragePurgedCount ?? 0,
-      hint: "Inspect data purges",
-      accent: "border-rose-500/30 hover:border-rose-400",
-    },
-  ];
+  const soap = activeVisit?.soapDraft || {};
+  const verifyFlags = Array.isArray(soap.verifyFlags) ? soap.verifyFlags : [];
 
   return (
-    <div className="space-y-5 p-4 md:p-6 text-slate-100">
-      {/* Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Admin & Audit Console</h1>
-          <p className="text-xs text-slate-400">
-            Interactive telemetry, consent revocation purges, and clinical event logs
-          </p>
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+      {/* Workspace Header Strip */}
+      <header className="border-b border-slate-800 bg-slate-900/90 px-4 lg:px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="h-9 w-9 rounded-xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-300 font-bold text-sm">
+            AC
+          </div>
+          <div>
+            <h1 className="text-base lg:text-lg font-semibold tracking-tight text-white">
+              Admin & Clinical Audit Workspace
+            </h1>
+            <p className="text-xs text-slate-400">
+              Live consultation inspector, zero-storage consent controls, and audit trail
+            </p>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setAutoRefresh((prev) => !prev)}
-            className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-              autoRefresh
-                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
-                : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
-            }`}
-          >
-            {autoRefresh ? "Live Sync: ON (10s)" : "Live Sync: OFF"}
-          </button>
-
+        {/* Compact Telemetry Strip */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5">
+            <span className="text-slate-400">Visits: </span>
+            <strong className="text-white">{analytics.totalVisits ?? visits.length}</strong>
+          </div>
+          <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-1.5">
+            <span className="text-emerald-300/80">Dual Consent: </span>
+            <strong className="text-emerald-200">{analytics.dualConsentCount ?? 0}</strong>
+          </div>
+          <div className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-1.5">
+            <span className="text-indigo-300/80">Approved SOAP: </span>
+            <strong className="text-indigo-200">{analytics.approvedSoapCount ?? 0}</strong>
+          </div>
+          <div className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-1.5">
+            <span className="text-rose-300/80">Purged: </span>
+            <strong className="text-rose-200">
+              {analytics.revokedConsentCount ?? analytics.zeroStoragePurgedCount ?? 0}
+            </strong>
+          </div>
           <button
             type="button"
             onClick={() => {
               setLoading(true);
-              loadAdminData();
+              loadWorkspaceData();
+              if (selectedVisitId) loadSelectedVisit(selectedVisitId);
             }}
-            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition"
+            className="rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-3 py-1.5 transition"
           >
-            {loading ? "Refreshing..." : "Refresh"}
+            {loading ? "Syncing..." : "Sync All"}
           </button>
         </div>
-      </div>
+      </header>
 
-      {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200 flex items-center justify-between">
-          <span>{error}</span>
+      {banner && (
+        <div
+          className={`mx-4 lg:mx-6 mt-3 rounded-xl border px-4 py-2.5 text-xs flex items-center justify-between ${
+            banner.type === "err"
+              ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
+              : "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+          }`}
+        >
+          <span>{banner.text}</span>
           <button
             type="button"
-            onClick={loadAdminData}
-            className="ml-4 rounded bg-rose-500/20 px-2.5 py-1 text-xs hover:bg-rose-500/30"
+            onClick={() => setBanner(null)}
+            className="ml-4 text-xs opacity-75 hover:opacity-100"
           >
-            Retry
+            Dismiss
           </button>
         </div>
       )}
 
-      {/* Clickable KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        {kpiCards.map((card) => (
-          <button
-            key={card.key}
-            type="button"
-            onClick={() => handleKpiClick(card.key)}
-            className={`text-left rounded-xl border bg-slate-900/80 p-4 transition ${card.accent}`}
-          >
-            <div className="text-xs text-slate-400">{card.label}</div>
-            <div className="mt-1 text-2xl font-bold text-white">{card.value}</div>
-            <div className="mt-1.5 text-[11px] text-indigo-300">{card.hint} →</div>
-          </button>
-        ))}
-      </div>
-
-      {/* Mode Switcher Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl border border-slate-800 bg-slate-900 p-1">
-          {[
-            { id: "overview", label: "Overview" },
-            { id: "audit", label: `Audit Trail (${filteredLogs.length})` },
-            { id: "privacy", label: "Consent & Zero-Storage" },
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
-                activeTab === tab.id
-                  ? "bg-slate-800 text-white shadow-sm"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-3 text-xs text-slate-400">
-          <span>
-            Active Sessions:{" "}
-            <strong className="text-slate-200">{overview?.activeSessionsCount ?? 0}</strong>
-          </span>
-          <span>
-            Avg SOAP Score:{" "}
-            <strong className="text-slate-200">
-              {analytics.avgQualityScore != null ? `${analytics.avgQualityScore}/100` : "—"}
-            </strong>
-          </span>
-          <span>
-            Fallbacks:{" "}
-            <strong className="text-slate-200">{analytics.fallbackCount ?? 0}</strong>
-          </span>
-        </div>
-      </div>
-
-      {/* TAB 1: OVERVIEW */}
-      {activeTab === "overview" && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          {/* Interactive Recent Visits Feed */}
-          <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+      {/* Main Split Workspace */}
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 p-4 lg:p-6">
+        {/* LEFT PANE (4 cols): Consultations Queue */}
+        <section className="lg:col-span-4 rounded-2xl border border-slate-800 bg-slate-900/70 flex flex-col overflow-hidden">
+          <div className="p-3.5 border-b border-slate-800 space-y-2.5">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-white">Recent Consultations</h2>
-              <button
-                type="button"
-                onClick={() => setActiveTab("audit")}
-                className="text-xs text-indigo-400 hover:text-indigo-300"
-              >
-                Open full audit log →
-              </button>
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                Consultations ({filteredVisits.length})
+              </h2>
+              <span className="text-[11px] text-slate-400">
+                Active sessions: {overview?.activeSessionsCount ?? 0}
+              </span>
             </div>
-
-            {recentVisits.length === 0 ? (
-              <p className="text-xs text-slate-400 py-6 text-center">
-                No recent visits recorded yet.
-              </p>
-            ) : (
-              <div className="divide-y divide-slate-800/80">
-                {recentVisits.slice(0, 8).map((visit) => (
-                  <div
-                    key={visit._id}
-                    className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="space-y-0.5">
-                      <div className="font-medium text-slate-100">
-                        {visit.patientName || "Patient"}{" "}
-                        <span className="text-slate-500 font-normal">
-                          · {visit.visitType || "Visit"}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-400">
-                        Status: <span className="text-slate-200">{visit.status || "—"}</span> ·
-                        Consent:{" "}
-                        <span
-                          className={
-                            visit.consentStatus === "REVOKED"
-                              ? "text-rose-300"
-                              : visit.consentStatus === "GRANTED"
-                                ? "text-emerald-300"
-                                : "text-amber-300"
-                          }
-                        >
-                          {visit.consentStatus || "PENDING"}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setVisitIdFilter(String(visit._id));
-                          setActiveTab("audit");
-                        }}
-                        className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
-                      >
-                        Audit Events
-                      </button>
-                      {typeof onOpenVisit === "function" && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenVisit(visit._id)}
-                          className="rounded-lg bg-indigo-600/20 border border-indigo-500/40 px-2.5 py-1 text-[11px] text-indigo-200 hover:bg-indigo-600/30"
-                        >
-                          Open Visit
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Quick Privacy & System Status Card */}
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-            <h2 className="text-sm font-semibold text-white">Governance Snapshot</h2>
-            <div className="space-y-2 text-xs">
-              <div className="flex items-center justify-between rounded-lg bg-slate-950/70 px-3 py-2">
-                <span className="text-slate-400">Dual Consent Required</span>
-                <span className="font-medium text-emerald-300">Enforced</span>
-              </div>
-              <div className="flex items-center justify-between rounded-lg bg-slate-950/70 px-3 py-2">
-                <span className="text-slate-400">Revocation Behavior</span>
-                <span className="font-medium text-rose-300">Immediate Purge</span>
-              </div>
-              <div className="flex items-center justify-between rounded-lg bg-slate-950/70 px-3 py-2">
-                <span className="text-slate-400">SOAP Quality Avg</span>
-                <span className="font-medium text-slate-200">
-                  {analytics.avgQualityScore != null ? `${analytics.avgQualityScore} pts` : "N/A"}
-                </span>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setActiveTab("privacy")}
-              className="w-full rounded-lg border border-slate-700 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition"
-            >
-              Inspect Consent & Zero-Storage Rules
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 2: INTERACTIVE AUDIT TRAIL */}
-      {activeTab === "audit" && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
-          {/* Search + Filters */}
-          <div className="flex flex-wrap items-center gap-2.5">
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search patient, action, actor, or details..."
-              className="flex-1 min-w-[200px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-            />
 
             <input
               type="text"
-              value={visitIdFilter}
-              onChange={(e) => setVisitIdFilter(e.target.value)}
-              placeholder="Filter by Visit ID"
-              className="w-44 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+              value={visitSearch}
+              onChange={(e) => setVisitSearch(e.target.value)}
+              placeholder="Search patient, visit type, or ID..."
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
             />
 
-            <select
-              value={actionFilter}
-              onChange={(e) => setActionFilter(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
-            >
-              {availableActions.map((act) => (
-                <option key={act} value={act}>
-                  {act === "ALL" ? "All Actions" : act}
-                </option>
+            <div className="flex flex-wrap gap-1.5">
+              {["ALL", "GRANTED", "PENDING", "REVOKED"].map((status) => (
+                <button
+                  key={status}
+                  type="button"
+                  onClick={() => setConsentFilter(status)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                    consentFilter === status
+                      ? "bg-indigo-600 text-white"
+                      : "bg-slate-800/80 text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {status === "ALL" ? "All Consent" : status}
+                </button>
               ))}
-            </select>
+            </div>
+          </div>
 
-            {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={resetFilters}
-                className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-              >
-                Reset
-              </button>
+          <div className="flex-1 overflow-y-auto divide-y divide-slate-800/70 max-h-[680px]">
+            {filteredVisits.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-400">
+                No consultations match the current filter.
+              </div>
+            ) : (
+              filteredVisits.map((visit) => {
+                const isSelected = String(visit._id) === String(selectedVisitId);
+                return (
+                  <button
+                    key={visit._id}
+                    type="button"
+                    onClick={() => setSelectedVisitId(String(visit._id))}
+                    className={`w-full text-left p-3.5 transition flex flex-col gap-1.5 ${
+                      isSelected
+                        ? "bg-indigo-600/15 border-l-2 border-l-indigo-400"
+                        : "hover:bg-slate-800/50"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-white truncate">
+                        {visit.patientName || "Patient"}
+                      </span>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${getVisitStatusPill(
+                          visit.status
+                        )}`}
+                      >
+                        {visit.status || "IN_PROGRESS"}
+                      </span>
+                    </div>
+
+                    <div className="text-xs text-slate-400 truncate">
+                      {visit.visitType || "Primary Care Follow-up"} · Lang:{" "}
+                      <span className="text-slate-300">{visit.targetLanguage || "en-IN"}</span>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-0.5">
+                      <span
+                        className={`rounded border px-2 py-0.5 text-[10px] font-medium ${getConsentPill(
+                          visit.consentStatus
+                        )}`}
+                      >
+                        Consent: {visit.consentStatus || "PENDING"}
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        Quality: <strong className="text-slate-200">{visit.qualityScore ?? 0}</strong>
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        {/* RIGHT PANE (8 cols): Interactive Visit & Audit Inspector */}
+        <section className="lg:col-span-8 rounded-2xl border border-slate-800 bg-slate-900/70 flex flex-col overflow-hidden">
+          {/* Selected Visit Context Bar */}
+          <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-900">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-base font-semibold text-white">
+                  {activeVisit ? activeVisit.patientName || "Patient" : "Select a Consultation"}
+                </h2>
+                {activeVisit && (
+                  <span
+                    className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${getConsentPill(
+                      activeVisit.consentStatus
+                    )}`}
+                  >
+                    {activeVisit.consentStatus}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {activeVisit
+                  ? `Visit ID: ${activeVisit._id} · Call ID: ${activeVisit.callId || "—"} · ${
+                      liveSession ? "Live Session Active" : "Session Inactive / Persisted"
+                    }`
+                  : "Choose a consultation on the left to inspect logs, SOAP notes, and live events."}
+              </p>
+            </div>
+
+            {activeVisit && (
+              <div className="flex flex-wrap items-center gap-2">
+                {typeof onOpenVisit === "function" && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenVisit(activeVisit._id)}
+                    className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-white transition"
+                  >
+                    Open in Doctor Workspace
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busyAction === "soap"}
+                  onClick={handleRegenerateSoap}
+                  className="rounded-lg border border-indigo-500/40 bg-indigo-600/20 hover:bg-indigo-600/30 px-3 py-1.5 text-xs font-medium text-indigo-200 transition disabled:opacity-50"
+                >
+                  {busyAction === "soap" ? "Generating..." : "Regenerate SOAP"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction === "purge"}
+                  onClick={handleRevokeAndPurge}
+                  className="rounded-lg border border-rose-500/40 bg-rose-600/20 hover:bg-rose-600/30 px-3 py-1.5 text-xs font-medium text-rose-200 transition disabled:opacity-50"
+                >
+                  {busyAction === "purge" ? "Purging..." : "Revoke & Purge"}
+                </button>
+              </div>
             )}
           </div>
 
-          {/* Role Filter Pills */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {ROLE_FILTERS.map((role) => (
+          {/* Inspector Sub-Tabs */}
+          <div className="px-4 pt-3 border-b border-slate-800 flex flex-wrap gap-2 bg-slate-950/40">
+            {[
+              { id: "audit", label: `Audit Trail (${visitScopedLogs.length})` },
+              { id: "soap", label: "SOAP & Transcript" },
+              { id: "consent", label: "Consent & Zero-Storage" },
+              { id: "stream", label: `Live SSE Feed (${liveFeed.length})` },
+            ].map((tab) => (
               <button
-                key={role}
+                key={tab.id}
                 type="button"
-                onClick={() => setRoleFilter(role)}
-                className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
-                  roleFilter === role
-                    ? "bg-indigo-600 text-white"
-                    : "bg-slate-800/80 text-slate-400 hover:text-slate-200"
+                onClick={() => setInspectorTab(tab.id)}
+                className={`px-3.5 py-2 text-xs font-medium border-b-2 transition ${
+                  inspectorTab === tab.id
+                    ? "border-indigo-400 text-white"
+                    : "border-transparent text-slate-400 hover:text-slate-200"
                 }`}
               >
-                {role === "ALL" ? "All Roles" : role}
+                {tab.label}
               </button>
             ))}
           </div>
 
-          {/* Expandable Audit Rows */}
-          {filteredLogs.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-slate-800 py-8 text-center text-xs text-slate-400">
-              No matching audit entries found.
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {filteredLogs.map((log, idx) => {
-                const rowKey = String(log._id || `${log.action}-${idx}`);
-                const isExpanded = expandedRowId === rowKey;
-                const linkedVisitId = String(log.visitId || log.metadata?.visitIdString || "");
-
-                return (
-                  <div
-                    key={rowKey}
-                    className="rounded-xl border border-slate-800 bg-slate-950/75 overflow-hidden"
+          {/* Inspector Body */}
+          <div className="p-4 flex-1 overflow-y-auto max-h-[600px] space-y-4">
+            {/* TAB 1: AUDIT TRAIL */}
+            {inspectorTab === "audit" && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={logSearch}
+                    onChange={(e) => setLogSearch(e.target.value)}
+                    placeholder="Filter audit actions, actors, or details..."
+                    className="flex-1 min-w-[190px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                  />
+                  <select
+                    value={actionFilter}
+                    onChange={(e) => setActionFilter(e.target.value)}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200"
                   >
-                    <button
-                      type="button"
-                      onClick={() => setExpandedRowId(isExpanded ? null : rowKey)}
-                      className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-900/70 transition"
-                    >
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <span
-                          className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${getBadgeTone(
-                            log.action
-                          )}`}
+                    {availableActions.map((a) => (
+                      <option key={a} value={a}>
+                        {a === "ALL" ? "All Actions" : a}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex gap-1">
+                    {ROLE_FILTERS.map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => setRoleFilter(r)}
+                        className={`rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                          roleFilter === r
+                            ? "bg-indigo-600 text-white"
+                            : "bg-slate-800 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {r}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {visitScopedLogs.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-400">
+                    No audit events recorded for this filter.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {visitScopedLogs.map((log, i) => {
+                      const key = String(log._id || `${log.action}-${i}`);
+                      const open = expandedLogKey === key;
+                      return (
+                        <div
+                          key={key}
+                          className="rounded-xl border border-slate-800 bg-slate-950/80 overflow-hidden"
                         >
-                          {log.action || "EVENT"}
-                        </span>
-                        <span className="text-xs font-medium text-slate-200 truncate">
-                          {log.patientName || "System / Visit"}
-                        </span>
-                        <span className="text-[11px] text-slate-400 truncate">
-                          {log.details}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-3 text-[11px] text-slate-400 shrink-0">
-                        <span className="uppercase rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-                          {log.actorRole || "system"}
-                        </span>
-                        <span>{formatTimestamp(log.createdAt || log.timestamp)}</span>
-                        <span className="text-slate-300">{isExpanded ? "▲" : "▼"}</span>
-                      </div>
-                    </button>
-
-                    {isExpanded && (
-                      <div className="border-t border-slate-800/80 bg-slate-900/60 px-4 py-3 text-xs space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-                          <div>
-                            Actor ID: <span className="text-slate-200">{log.actorId || "—"}</span> ·
-                            Visit ID: <span className="text-slate-200">{linkedVisitId || "—"}</span>
-                          </div>
-                          {linkedVisitId && (
-                            <button
-                              type="button"
-                              onClick={() => setVisitIdFilter(linkedVisitId)}
-                              className="text-indigo-400 hover:text-indigo-300"
-                            >
-                              Filter this visit
-                            </button>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedLogKey(open ? null : key)}
+                            className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-900/70"
+                          >
+                            <div className="min-w-0 flex flex-wrap items-center gap-2">
+                              <span className="rounded bg-indigo-500/15 border border-indigo-500/30 px-2 py-0.5 text-[11px] font-medium text-indigo-200">
+                                {log.action}
+                              </span>
+                              <span className="text-xs text-slate-200 truncate">
+                                {log.details || "—"}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2.5 text-[11px] text-slate-400 shrink-0">
+                              <span className="uppercase rounded bg-slate-800 px-1.5 py-0.5 text-[10px]">
+                                {log.actorRole || "system"}
+                              </span>
+                              <span>{formatTime(log.createdAt || log.timestamp)}</span>
+                              <span>{open ? "▲" : "▼"}</span>
+                            </div>
+                          </button>
+                          {open && (
+                            <div className="border-t border-slate-800/80 bg-slate-900/50 px-3.5 py-2.5 text-xs space-y-1.5">
+                              <div className="text-[11px] text-slate-400">
+                                Actor: <strong className="text-slate-200">{log.actorId || "—"}</strong>{" "}
+                                · Visit:{" "}
+                                <strong className="text-slate-200">
+                                  {String(log.visitId || log.metadata?.visitIdString || "—")}
+                                </strong>
+                              </div>
+                              {log.metadata && (
+                                <pre className="rounded-lg bg-slate-950 p-2.5 text-[11px] text-slate-300 overflow-x-auto">
+                                  {JSON.stringify(log.metadata, null, 2)}
+                                </pre>
+                              )}
+                            </div>
                           )}
                         </div>
-
-                        {log.metadata && Object.keys(log.metadata).length > 0 && (
-                          <pre className="rounded-lg bg-slate-950 p-2.5 text-[11px] text-slate-300 overflow-x-auto">
-                            {JSON.stringify(log.metadata, null, 2)}
-                          </pre>
-                        )}
-                      </div>
-                    )}
+                      );
+                    })}
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+                )}
+              </div>
+            )}
 
-      {/* TAB 3: CONSENT & ZERO-STORAGE */}
-      {activeTab === "privacy" && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-4 text-xs">
-          <div>
-            <h2 className="text-sm font-semibold text-white">
-              Consent & Zero-Storage Purge Lifecycle
-            </h2>
-            <p className="text-slate-400 mt-0.5">
-              Audio chunks and SOAP generation require dual doctor and patient consent. Revoking
-              consent immediately purges active session memory and clears stored transcript/SOAP
-              fields while keeping an immutable audit entry.
-            </p>
-          </div>
+            {/* TAB 2: SOAP & TRANSCRIPT */}
+            {inspectorTab === "soap" && activeVisit && (
+              <div className="space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span>
+                      Quality Score:{" "}
+                      <strong className="text-emerald-300">{activeVisit.qualityScore ?? 0}/100</strong>
+                    </span>
+                    <span>
+                      AI Fallback:{" "}
+                      <strong className="text-amber-300">
+                        {activeVisit.aiFallbackUsed ? "Yes" : "No"}
+                      </strong>
+                    </span>
+                    <span>
+                      Status: <strong className="text-white">{activeVisit.status}</strong>
+                    </span>
+                  </div>
+                </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 space-y-1">
-              <div className="font-semibold text-emerald-300">1. Dual Consent Gate</div>
-              <p className="text-slate-400">
-                Both doctor and patient consent must be GRANTED before audio chunks enter{" "}
-                <code>CallSession</code> or generate SOAP notes.
-              </p>
-            </div>
-            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 space-y-1">
-              <div className="font-semibold text-rose-300">2. Immediate Purge</div>
-              <p className="text-slate-400">
-                Revoking consent triggers <code>purgeSessionData</code>, wipes transcripts,
-                subtitles, dialogues, and SOAP drafts, and broadcasts <code>dataPurged</code>.
-              </p>
-            </div>
-            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 space-y-1">
-              <div className="font-semibold text-sky-300">3. Audit Accountability</div>
-              <p className="text-slate-400">
-                Every consent grant, revocation purge, audio chunk, and SOAP sign-off writes a
-                structured record to <code>AuditLog</code>.
-              </p>
-            </div>
-          </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {[
+                    ["Subjective (S)", soap.subjective],
+                    ["Objective (O)", soap.objective],
+                    ["Assessment (A)", soap.assessment],
+                    ["Plan (P)", soap.plan],
+                  ].map(([title, body]) => (
+                    <div
+                      key={title}
+                      className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-1"
+                    >
+                      <div className="font-semibold text-indigo-300">{title}</div>
+                      <p className="text-slate-300 whitespace-pre-wrap leading-relaxed">
+                        {body || "No content recorded."}
+                      </p>
+                    </div>
+                  ))}
+                </div>
 
-          <div className="flex items-center justify-between pt-1">
-            <span className="text-slate-400">
-              Recorded revocation/purge events:{" "}
-              <strong className="text-rose-300">
-                {analytics.revokedConsentCount ?? analytics.zeroStoragePurgedCount ?? 0}
-              </strong>
-            </span>
-            <button
-              type="button"
-              onClick={() => handleKpiClick("revoked")}
-              className="rounded-lg bg-rose-500/20 border border-rose-500/40 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/30"
-            >
-              Inspect Purge Events in Audit Trail →
-            </button>
+                {verifyFlags.length > 0 && (
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 space-y-1.5">
+                    <div className="font-semibold text-amber-200">
+                      Clinician Verification Flags ({verifyFlags.length})
+                    </div>
+                    <ul className="list-disc list-inside text-amber-100/90 space-y-0.5">
+                      {verifyFlags.map((flag, i) => (
+                        <li key={i}>{typeof flag === "string" ? flag : JSON.stringify(flag)}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-1">
+                  <div className="font-semibold text-slate-200">Dialogue Transcript</div>
+                  <pre className="text-[11px] text-slate-300 whitespace-pre-wrap max-h-48 overflow-y-auto">
+                    {activeVisit.transcript ||
+                      activeVisit.dialogueSummary ||
+                      "Transcript empty or purged."}
+                  </pre>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 3: CONSENT & ZERO-STORAGE */}
+            {inspectorTab === "consent" && activeVisit && (
+              <div className="space-y-4 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                    <div className="text-slate-400">Doctor Consent</div>
+                    <div className="mt-1 text-sm font-semibold text-white">
+                      {activeVisit.doctorConsent || "GRANTED"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                    <div className="text-slate-400">Patient Consent</div>
+                    <div className="mt-1 text-sm font-semibold text-white">
+                      {activeVisit.patientConsent || "PENDING"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                    <div className="text-slate-400">Effective State</div>
+                    <div className="mt-1 text-sm font-semibold text-indigo-300">
+                      {activeVisit.consentStatus || "PENDING"}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2">
+                  <div className="font-semibold text-white">Zero-Storage Purge Guarantee</div>
+                  <p className="text-slate-400 leading-relaxed">
+                    Triggering <strong className="text-rose-300">Revoke & Purge</strong> sets
+                    consent to <code className="text-slate-200">REVOKED</code>, calls{" "}
+                    <code className="text-slate-200">callSessionManager.purgeSessionData</code>,
+                    clears stored transcripts, subtitles, dialogues, and SOAP drafts on the visit,
+                    and emits a <code className="text-slate-200">dataPurged</code> event to
+                    connected clients.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={busyAction === "purge"}
+                    onClick={handleRevokeAndPurge}
+                    className="mt-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-medium px-3.5 py-2 text-xs transition disabled:opacity-50"
+                  >
+                    {busyAction === "purge"
+                      ? "Purging Session Data..."
+                      : "Execute Zero-Storage Purge Now"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 4: LIVE SSE FEED */}
+            {inspectorTab === "stream" && (
+              <div className="space-y-2 text-xs">
+                {liveFeed.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-slate-400">
+                    Connected to visit SSE stream. Real-time subtitle, SOAP, and purge events will
+                    appear here as they occur.
+                  </div>
+                ) : (
+                  liveFeed.map((item) => (
+                    <div
+                      key={item.id}
+                      className="rounded-xl border border-slate-800 bg-slate-950/80 p-3 space-y-1"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-emerald-300">{item.eventName}</span>
+                        <span className="text-[11px] text-slate-400">{formatTime(item.at)}</span>
+                      </div>
+                      <pre className="text-[11px] text-slate-300 overflow-x-auto">
+                        {JSON.stringify(item.payload, null, 2)}
+                      </pre>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
-        </div>
-      )}
+        </section>
+      </div>
     </div>
   );
 }
