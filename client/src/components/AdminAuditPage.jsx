@@ -4,6 +4,45 @@ import { apiRequest } from "../api";
 const ROLE_OPTIONS = ["ALL", "doctor", "patient", "system"];
 const SSE_EVENTS = ["connected", "subtitle", "soapGenerated", "dataPurged", "sessionEnded"];
 
+const UI = {
+  pageBg: "#F6F5FB",
+  cardBg: "#FFFFFF",
+  softBg: "#FAF9FF",
+  border: "#E5E7EB",
+  borderSoft: "#ECE9F6",
+  text: "#0F172A",
+  muted: "#64748B",
+  purple: "#7C3AED",
+  purpleDark: "#6D28D9",
+  purpleSoft: "#EDE9FE",
+  purpleText: "#5B21B6",
+  greenBg: "#DCFCE7",
+  greenText: "#15803D",
+  roseBg: "#FFE4E6",
+  roseText: "#BE123C",
+  amberBg: "#FEF3C7",
+  amberText: "#92400E",
+};
+
+const cardStyle = {
+  background: UI.cardBg,
+  border: `1px solid ${UI.border}`,
+  borderRadius: "16px",
+  boxShadow: "0 1px 3px rgba(15, 23, 42, 0.04)",
+};
+
+const inputStyle = {
+  width: "100%",
+  boxSizing: "border-box",
+  padding: "10px 12px",
+  borderRadius: "10px",
+  border: `1px solid ${UI.border}`,
+  background: "#FFFFFF",
+  color: UI.text,
+  fontSize: "13px",
+  outline: "none",
+};
+
 function formatClock(ts) {
   if (!ts) return "—";
   const d = new Date(ts);
@@ -15,18 +54,18 @@ function formatClock(ts) {
   });
 }
 
-function actionPillClass(action = "") {
+function getActionBadgeStyle(action = "") {
   const act = String(action).toUpperCase();
   if (act.includes("REVOKED") || act.includes("PURGED")) {
-    return "bg-rose-100 text-rose-700 border-rose-200";
+    return { background: UI.roseBg, color: UI.roseText, border: "1px solid #FECDD3" };
   }
   if (act.includes("APPROVED") || act.includes("GRANTED")) {
-    return "bg-emerald-100 text-emerald-700 border-emerald-200";
+    return { background: UI.greenBg, color: UI.greenText, border: "1px solid #BBF7D0" };
   }
   if (act.includes("SOAP") || act.includes("FALLBACK")) {
-    return "bg-violet-100 text-violet-700 border-violet-200";
+    return { background: UI.purpleSoft, color: UI.purpleText, border: "1px solid #DDD6FE" };
   }
-  return "bg-slate-100 text-slate-700 border-slate-200";
+  return { background: "#F1F5F9", color: "#334155", border: "1px solid #E2E8F0" };
 }
 
 export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
@@ -37,7 +76,7 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
   const [selectedVisitId, setSelectedVisitId] = useState("");
   const [visitPayload, setVisitPayload] = useState(null);
 
-  const [activeTab, setActiveTab] = useState("matrix"); // "matrix" | "consent" | "soap" | "sse"
+  const [activeTab, setActiveTab] = useState("matrix");
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("ALL");
   const [actionFilter, setActionFilter] = useState("ALL");
@@ -50,11 +89,9 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
   const [busyKey, setBusyKey] = useState("");
   const [toast, setToast] = useState(null);
 
-  // Consent sandbox state
   const [docConsentDraft, setDocConsentDraft] = useState("GRANTED");
   const [patConsentDraft, setPatConsentDraft] = useState("PENDING");
 
-  // SOAP editor state
   const [soapDraft, setSoapDraft] = useState({
     subjective: "",
     objective: "",
@@ -64,7 +101,6 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
   const [summaryDraft, setSummaryDraft] = useState("");
   const [verifiedFlags, setVerifiedFlags] = useState({});
 
-  // SSE stream state
   const [sseItems, setSseItems] = useState([]);
   const [ssePaused, setSsePaused] = useState(false);
   const [sseFilter, setSseFilter] = useState("ALL");
@@ -326,54 +362,153 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
 
   const flags = Array.isArray(visit?.soapDraft?.verifyFlags) ? visit.soapDraft.verifyFlags : [];
 
+  const metrics = [
+    {
+      label: "Total Consultations",
+      value: analytics.totalVisits ?? visits.length,
+      sub: "Tracked in workspace",
+      color: UI.text,
+    },
+    {
+      label: "Dual Consent Granted",
+      value: analytics.dualConsentCount ?? 0,
+      sub: "Doctor & patient active",
+      color: UI.greenText,
+    },
+    {
+      label: "Approved SOAP Notes",
+      value: analytics.approvedSoapCount ?? 0,
+      sub: "Signed & archived",
+      color: UI.purpleDark,
+    },
+    {
+      label: "Zero-Storage Purges",
+      value: analytics.revokedConsentCount ?? analytics.zeroStoragePurgedCount ?? 0,
+      sub: "Consent revoked & cleared",
+      color: UI.roseText,
+    },
+  ];
+
   return (
-    <div className="min-h-screen bg-[#F8F7FC] text-slate-900 flex flex-col">
-      {/* Top Bar Matching Doctor Portal Header */}
-      <header className="sticky top-0 z-20 bg-white border-b border-slate-200/80 px-4 lg:px-8 py-3">
-        <div className="max-w-[1380px] mx-auto flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <span className="h-9 w-9 rounded-xl bg-violet-100 border border-violet-200 text-violet-700 font-bold text-sm flex items-center justify-center">
+    <div
+      style={{
+        minHeight: "100vh",
+        background: UI.pageBg,
+        color: UI.text,
+        fontFamily: "Inter, system-ui, -apple-system, BlinkMacSystemFont, sans-serif",
+      }}
+    >
+      {/* Top Bar */}
+      <header
+        style={{
+          position: "sticky",
+          top: 0,
+          zIndex: 20,
+          background: "#FFFFFF",
+          borderBottom: `1px solid ${UI.border}`,
+          padding: "12px 24px",
+        }}
+      >
+        <div
+          style={{
+            maxWidth: "1360px",
+            margin: "0 auto",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: "12px",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+            <div
+              style={{
+                width: "36px",
+                height: "36px",
+                borderRadius: "10px",
+                background: UI.purpleSoft,
+                color: UI.purpleDark,
+                fontWeight: 700,
+                fontSize: "13px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
               CA
-            </span>
+            </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm sm:text-[15px] font-bold text-slate-900">
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <span style={{ fontWeight: 700, fontSize: "15px", color: UI.text }}>
                   Convo Assistant · Audit &amp; Metrics
-                </h1>
-                <span className="rounded-full bg-violet-100 text-violet-700 px-2.5 py-0.5 text-[10px] font-bold tracking-wide">
+                </span>
+                <span
+                  style={{
+                    background: UI.purpleSoft,
+                    color: UI.purpleDark,
+                    fontSize: "10px",
+                    fontWeight: 700,
+                    padding: "2px 8px",
+                    borderRadius: "999px",
+                    letterSpacing: "0.04em",
+                  }}
+                >
                   ADMIN
                 </span>
               </div>
-              <p className="text-xs text-slate-500">
+              <div style={{ fontSize: "12px", color: UI.muted }}>
                 Governance console, consent purges, SOAP verification &amp; live stream
-              </p>
+              </div>
             </div>
           </div>
 
-          {/* Segmented Switcher & Controls Matching Reference */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
             {typeof onSwitchToDoctor === "function" && (
               <button
                 type="button"
                 onClick={onSwitchToDoctor}
-                className="rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold px-3.5 py-2 transition"
+                style={{
+                  padding: "8px 14px",
+                  borderRadius: "9px",
+                  border: `1px solid ${UI.border}`,
+                  background: "#FFFFFF",
+                  color: UI.text,
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
               >
                 Consultation &amp; SOAP
               </button>
             )}
 
-            <span className="rounded-lg bg-[#6D28D9] text-white text-xs font-semibold px-3.5 py-2 shadow-xs">
+            <span
+              style={{
+                padding: "8px 14px",
+                borderRadius: "9px",
+                background: UI.purpleDark,
+                color: "#FFFFFF",
+                fontSize: "12px",
+                fontWeight: 600,
+              }}
+            >
               Audit &amp; Metrics
             </span>
 
             <button
               type="button"
               onClick={() => setAutoPoll((p) => !p)}
-              className={`rounded-lg border px-3 py-2 text-xs font-semibold transition ${
-                autoPoll
-                  ? "border-emerald-300 bg-emerald-50 text-emerald-700"
-                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-              }`}
+              style={{
+                padding: "8px 12px",
+                borderRadius: "9px",
+                border: `1px solid ${autoPoll ? "#86EFAC" : UI.border}`,
+                background: autoPoll ? "#F0FDF4" : "#FFFFFF",
+                color: autoPoll ? UI.greenText : "#334155",
+                fontSize: "12px",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
             >
               {autoPoll ? "Live: 10s" : "Live: Off"}
             </button>
@@ -384,7 +519,16 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                 syncTelemetry();
                 if (selectedVisitId) syncVisitDetail(selectedVisitId);
               }}
-              className="rounded-lg border border-violet-200 bg-violet-50/70 hover:bg-violet-100 text-violet-700 text-xs font-semibold px-3.5 py-2 transition"
+              style={{
+                padding: "8px 14px",
+                borderRadius: "9px",
+                border: "1px solid #DDD6FE",
+                background: UI.softBg,
+                color: UI.purpleDark,
+                fontSize: "12px",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
             >
               {loading ? "Syncing..." : "Sync"}
             </button>
@@ -392,83 +536,124 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
         </div>
       </header>
 
-      {toast && (
-        <div className="max-w-[1380px] w-full mx-auto px-4 lg:px-8 pt-4">
+      <div style={{ maxWidth: "1360px", margin: "0 auto", padding: "24px" }}>
+        {toast && (
           <div
-            className={`rounded-2xl border px-4 py-3 text-xs font-medium flex items-center justify-between ${
-              toast.kind === "err"
-                ? "border-rose-200 bg-rose-50 text-rose-800"
-                : "border-emerald-200 bg-emerald-50 text-emerald-800"
-            }`}
+            style={{
+              ...cardStyle,
+              marginBottom: "18px",
+              padding: "12px 16px",
+              background: toast.kind === "err" ? "#FFF1F2" : "#F0FDF4",
+              borderColor: toast.kind === "err" ? "#FECDD3" : "#BBF7D0",
+              color: toast.kind === "err" ? UI.roseText : UI.greenText,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              fontSize: "12px",
+              fontWeight: 600,
+            }}
           >
             <span>{toast.text}</span>
-            <button type="button" onClick={() => setToast(null)} className="font-semibold underline ml-4">
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              style={{
+                background: "transparent",
+                border: "none",
+                color: "inherit",
+                fontWeight: 700,
+                textDecoration: "underline",
+                cursor: "pointer",
+              }}
+            >
               Dismiss
             </button>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Main Content */}
-      <main className="flex-1 max-w-[1380px] w-full mx-auto px-4 lg:px-8 py-6 space-y-5">
-        {/* Metric Summary Cards Row */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="rounded-2xl bg-white border border-slate-200/80 p-4">
-            <div className="text-xs font-medium text-slate-500">Total Consultations</div>
-            <div className="mt-1 text-2xl font-bold text-slate-900">
-              {analytics.totalVisits ?? visits.length}
+        {/* 4 Metric Cards Row */}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+            gap: "16px",
+            marginBottom: "20px",
+          }}
+        >
+          {metrics.map((m) => (
+            <div key={m.label} style={{ ...cardStyle, padding: "18px 20px" }}>
+              <div style={{ fontSize: "12px", fontWeight: 600, color: UI.muted }}>{m.label}</div>
+              <div
+                style={{
+                  fontSize: "26px",
+                  fontWeight: 700,
+                  color: m.color,
+                  marginTop: "6px",
+                  lineHeight: 1.15,
+                }}
+              >
+                {m.value}
+              </div>
+              <div style={{ fontSize: "11px", color: UI.muted, marginTop: "6px" }}>{m.sub}</div>
             </div>
-            <div className="mt-1 text-[11px] text-slate-400">Tracked in workspace</div>
-          </div>
-
-          <div className="rounded-2xl bg-white border border-slate-200/80 p-4">
-            <div className="text-xs font-medium text-slate-500">Dual Consent Granted</div>
-            <div className="mt-1 text-2xl font-bold text-emerald-700">
-              {analytics.dualConsentCount ?? 0}
-            </div>
-            <div className="mt-1 text-[11px] text-emerald-600/80">Doctor &amp; patient active</div>
-          </div>
-
-          <div className="rounded-2xl bg-white border border-slate-200/80 p-4">
-            <div className="text-xs font-medium text-slate-500">Approved SOAP Notes</div>
-            <div className="mt-1 text-2xl font-bold text-violet-700">
-              {analytics.approvedSoapCount ?? 0}
-            </div>
-            <div className="mt-1 text-[11px] text-violet-600/80">Signed &amp; archived</div>
-          </div>
-
-          <div className="rounded-2xl bg-white border border-slate-200/80 p-4">
-            <div className="text-xs font-medium text-slate-500">Zero-Storage Purges</div>
-            <div className="mt-1 text-2xl font-bold text-rose-700">
-              {analytics.revokedConsentCount ?? analytics.zeroStoragePurgedCount ?? 0}
-            </div>
-            <div className="mt-1 text-[11px] text-rose-600/80">Consent revoked &amp; cleared</div>
-          </div>
+          ))}
         </div>
 
-        {/* Two-Column Card Layout Matching Reference */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* LEFT CARD (4 cols): Filter & Scope Controls */}
-          <aside className="lg:col-span-4 rounded-2xl bg-white border border-slate-200/80 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold text-slate-900">Audit Filters</h2>
+        {/* Main 2-Column Workspace */}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+            gap: "20px",
+            alignItems: "start",
+          }}
+        >
+          {/* Left Filter Card */}
+          <aside
+            style={{
+              ...cardStyle,
+              padding: "20px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "16px",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <h2 style={{ margin: 0, fontSize: "15px", fontWeight: 700, color: UI.text }}>
+                Audit Filters
+              </h2>
               <button
                 type="button"
                 onClick={resetAllFilters}
-                className="text-xs font-semibold text-violet-700 hover:text-violet-900"
+                style={{
+                  background: "transparent",
+                  border: "none",
+                  color: UI.purpleDark,
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
               >
                 Reset all
               </button>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-slate-700">
+            <div>
+              <label
+                style={{
+                  display: "block",
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  color: "#334155",
+                  marginBottom: "6px",
+                }}
+              >
                 Consultation / Visit
               </label>
               <select
                 value={selectedVisitId}
                 onChange={(e) => setSelectedVisitId(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-medium text-slate-900 focus:border-violet-500 focus:outline-none"
+                style={inputStyle}
               >
                 {visits.length === 0 ? (
                   <option value="">No visits found</option>
@@ -482,43 +667,80 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
               </select>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-slate-700">Search Logs</label>
+            <div>
+              <label
+                style={{
+                  display: "block",
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  color: "#334155",
+                  marginBottom: "6px",
+                }}
+              >
+                Search Logs
+              </label>
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Action, patient, actor, detail..."
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs text-slate-900 focus:border-violet-500 focus:outline-none"
+                style={inputStyle}
               />
             </div>
 
-            <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-slate-700">Actor Role</div>
-              <div className="grid grid-cols-2 gap-2">
-                {ROLE_OPTIONS.map((role) => (
-                  <button
-                    key={role}
-                    type="button"
-                    onClick={() => setRoleFilter(role)}
-                    className={`rounded-xl px-3 py-2 text-xs font-semibold border transition ${
-                      roleFilter === role
-                        ? "border-[#6D28D9] bg-[#6D28D9] text-white"
-                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-                    }`}
-                  >
-                    {role === "ALL" ? "All Roles" : role}
-                  </button>
-                ))}
+            <div>
+              <div
+                style={{
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  color: "#334155",
+                  marginBottom: "8px",
+                }}
+              >
+                Actor Role
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                {ROLE_OPTIONS.map((role) => {
+                  const active = roleFilter === role;
+                  return (
+                    <button
+                      key={role}
+                      type="button"
+                      onClick={() => setRoleFilter(role)}
+                      style={{
+                        padding: "9px 10px",
+                        borderRadius: "10px",
+                        border: `1px solid ${active ? UI.purpleDark : UI.border}`,
+                        background: active ? UI.purpleDark : "#FFFFFF",
+                        color: active ? "#FFFFFF" : "#334155",
+                        fontSize: "12px",
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {role === "ALL" ? "All Roles" : role}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-slate-700">Event Action</label>
+            <div>
+              <label
+                style={{
+                  display: "block",
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  color: "#334155",
+                  marginBottom: "6px",
+                }}
+              >
+                Event Action
+              </label>
               <select
                 value={actionFilter}
                 onChange={(e) => setActionFilter(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-medium text-slate-900 focus:border-violet-500 focus:outline-none"
+                style={inputStyle}
               >
                 {actionChoices.map((act) => (
                   <option key={act} value={act}>
@@ -528,18 +750,47 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
               </select>
             </div>
 
-            <label className="flex items-center justify-between rounded-xl border border-slate-200/90 bg-[#FAF9FF] px-3.5 py-2.5 text-xs cursor-pointer">
-              <span className="font-semibold text-slate-700">Scope to selected visit</span>
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "11px 12px",
+                borderRadius: "10px",
+                background: UI.softBg,
+                border: `1px solid ${UI.borderSoft}`,
+                fontSize: "12px",
+                fontWeight: 600,
+                color: "#334155",
+                cursor: "pointer",
+              }}
+            >
+              <span>Scope to selected visit</span>
               <input
                 type="checkbox"
                 checked={onlySelectedVisit}
                 onChange={(e) => setOnlySelectedVisit(e.target.checked)}
-                className="rounded border-slate-300 text-[#6D28D9] focus:ring-violet-500"
               />
             </label>
 
-            <div className="pt-2 border-t border-slate-100 space-y-2">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+            <div
+              style={{
+                borderTop: `1px solid ${UI.border}`,
+                paddingTop: "14px",
+                display: "flex",
+                flexDirection: "column",
+                gap: "8px",
+              }}
+            >
+              <div
+                style={{
+                  fontSize: "11px",
+                  fontWeight: 700,
+                  color: UI.muted,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.05em",
+                }}
+              >
                 Quick Views
               </div>
               <button
@@ -548,7 +799,17 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                   setActionFilter("CONSENT_REVOKED_PURGED");
                   setActiveTab("matrix");
                 }}
-                className="w-full text-left rounded-xl border border-rose-200 bg-rose-50/60 hover:bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700 transition"
+                style={{
+                  textAlign: "left",
+                  padding: "10px 12px",
+                  borderRadius: "10px",
+                  border: "1px solid #FECDD3",
+                  background: "#FFF1F2",
+                  color: UI.roseText,
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
               >
                 Consent Purges Only
               </button>
@@ -558,95 +819,171 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                   setActionFilter("SOAP_APPROVED");
                   setActiveTab("matrix");
                 }}
-                className="w-full text-left rounded-xl border border-emerald-200 bg-emerald-50/60 hover:bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-700 transition"
+                style={{
+                  textAlign: "left",
+                  padding: "10px 12px",
+                  borderRadius: "10px",
+                  border: "1px solid #BBF7D0",
+                  background: "#F0FDF4",
+                  color: UI.greenText,
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
               >
                 Approved SOAPs Only
               </button>
             </div>
           </aside>
 
-          {/* RIGHT CARD (8 cols): Inspector & Workspace */}
-          <section className="lg:col-span-8 rounded-2xl bg-white border border-slate-200/80 overflow-hidden">
-            {/* Visit Header Strip */}
-            <div className="px-5 py-4 border-b border-slate-200/80 bg-[#FAF9FF] flex flex-wrap items-center justify-between gap-3">
+          {/* Right Inspector Card */}
+          <section style={{ ...cardStyle, overflow: "hidden" }}>
+            <div
+              style={{
+                padding: "16px 20px",
+                background: UI.softBg,
+                borderBottom: `1px solid ${UI.border}`,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: "12px",
+              }}
+            >
               <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-bold text-slate-900">
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <span style={{ fontWeight: 700, fontSize: "14px", color: UI.text }}>
                     {visit ? visit.patientName || "Patient" : "Select or inspect a visit"}
                   </span>
                   {visit && (
-                    <span className="rounded-full bg-violet-100 text-violet-700 px-2.5 py-0.5 text-[11px] font-semibold">
+                    <span
+                      style={{
+                        background: UI.purpleSoft,
+                        color: UI.purpleText,
+                        fontSize: "11px",
+                        fontWeight: 600,
+                        padding: "2px 10px",
+                        borderRadius: "999px",
+                      }}
+                    >
                       Consent: {visit.consentStatus || "PENDING"}
                     </span>
                   )}
                   {visit?.status && (
                     <span
-                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                        visit.status === "APPROVED"
-                          ? "bg-emerald-100 text-emerald-700"
-                          : "bg-violet-100 text-violet-700"
-                      }`}
+                      style={{
+                        background: visit.status === "APPROVED" ? UI.greenBg : UI.purpleSoft,
+                        color: visit.status === "APPROVED" ? UI.greenText : UI.purpleText,
+                        fontSize: "11px",
+                        fontWeight: 600,
+                        padding: "2px 10px",
+                        borderRadius: "999px",
+                      }}
                     >
                       {visit.status}
                     </span>
                   )}
                   {session && (
-                    <span className="rounded-full bg-emerald-100 text-emerald-800 px-2.5 py-0.5 text-[11px] font-semibold">
+                    <span
+                      style={{
+                        background: UI.greenBg,
+                        color: UI.greenText,
+                        fontSize: "11px",
+                        fontWeight: 600,
+                        padding: "2px 10px",
+                        borderRadius: "999px",
+                      }}
+                    >
                       Live Stream Active
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <div style={{ fontSize: "12px", color: UI.muted, marginTop: "4px" }}>
                   {visit
-                    ? `ID: ${visit._id} · Quality Score: ${visit.qualityScore ?? 0}/100`
-                    : "Choose a consultation from the left card to manage consent, SOAP, or SSE."}
-                </p>
+                    ? `Visit ID: ${visit._id} · Quality Score: ${visit.qualityScore ?? 0}/100`
+                    : "Choose a consultation on the left to inspect consent, SOAP drafts, or SSE events."}
+                </div>
               </div>
 
               {visit && typeof onOpenVisit === "function" && (
                 <button
                   type="button"
                   onClick={() => onOpenVisit(visit._id)}
-                  className="rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold px-3.5 py-2 transition"
+                  style={{
+                    padding: "8px 14px",
+                    borderRadius: "9px",
+                    border: `1px solid ${UI.border}`,
+                    background: "#FFFFFF",
+                    color: UI.text,
+                    fontSize: "12px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
                 >
-                  Open in Doctor Portal
+                  Open in Doctor Portal →
                 </button>
               )}
             </div>
 
-            {/* Tab Bar */}
-            <div className="px-5 pt-2 border-b border-slate-200/80 flex flex-wrap gap-2 bg-white">
+            {/* Tabs */}
+            <div
+              style={{
+                display: "flex",
+                gap: "6px",
+                padding: "8px 20px 0",
+                borderBottom: `1px solid ${UI.border}`,
+                background: "#FFFFFF",
+                flexWrap: "wrap",
+              }}
+            >
               {[
                 { id: "matrix", label: `Audit Matrix (${visibleLogs.length})` },
                 { id: "consent", label: "Consent & Zero-Storage" },
                 { id: "soap", label: "SOAP & Flags Editor" },
                 { id: "sse", label: `Live SSE (${visibleSse.length})` },
-              ].map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 transition ${
-                    activeTab === tab.id
-                      ? "border-[#6D28D9] text-[#6D28D9]"
-                      : "border-transparent text-slate-500 hover:text-slate-800"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
+              ].map((t) => {
+                const isActive = activeTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setActiveTab(t.id)}
+                    style={{
+                      padding: "10px 14px",
+                      border: "none",
+                      borderBottom: `2px solid ${isActive ? UI.purpleDark : "transparent"}`,
+                      background: "transparent",
+                      color: isActive ? UI.purpleDark : UI.muted,
+                      fontSize: "12px",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="p-5 space-y-4">
-              {/* 1. AUDIT MATRIX */}
+            <div style={{ padding: "20px" }}>
+              {/* TAB 1: AUDIT MATRIX */}
               {activeTab === "matrix" && (
-                <div className="space-y-2.5">
+                <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
                   {visibleLogs.length === 0 ? (
-                    <div className="rounded-2xl border border-dashed border-slate-200 py-12 text-center">
-                      <p className="text-sm font-semibold text-slate-700">No matching audit events</p>
-                      <p className="text-xs text-slate-500 mt-1">
-                        Adjust your role, event, or keyword filters on the left.
-                      </p>
+                    <div
+                      style={{
+                        border: `1px dashed ${UI.border}`,
+                        borderRadius: "14px",
+                        padding: "44px 16px",
+                        textAlign: "center",
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: "14px", color: UI.text }}>
+                        No audit entries match your current filters
+                      </div>
+                      <div style={{ fontSize: "12px", color: UI.muted, marginTop: "4px" }}>
+                        Try resetting filters or switching to another consultation.
+                      </div>
                     </div>
                   ) : (
                     visibleLogs.map((log, idx) => {
@@ -657,44 +994,117 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                       return (
                         <div
                           key={rowKey}
-                          className="rounded-xl border border-slate-200/90 bg-white overflow-hidden"
+                          style={{
+                            border: `1px solid ${UI.border}`,
+                            borderRadius: "12px",
+                            background: "#FFFFFF",
+                            overflow: "hidden",
+                          }}
                         >
                           <button
                             type="button"
                             onClick={() => setExpandedId(expanded ? null : rowKey)}
-                            className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#FAF9FF] transition"
+                            style={{
+                              width: "100%",
+                              padding: "12px 14px",
+                              border: "none",
+                              background: expanded ? UI.softBg : "#FFFFFF",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: "12px",
+                              textAlign: "left",
+                              cursor: "pointer",
+                            }}
                           >
-                            <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: "10px",
+                                minWidth: 0,
+                                flex: 1,
+                              }}
+                            >
                               <span
-                                className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase shrink-0 ${actionPillClass(
-                                  log.action
-                                )}`}
+                                style={{
+                                  ...getActionBadgeStyle(log.action),
+                                  fontSize: "10px",
+                                  fontWeight: 700,
+                                  padding: "3px 9px",
+                                  borderRadius: "999px",
+                                  whiteSpace: "nowrap",
+                                }}
                               >
                                 {log.action}
                               </span>
-                              <span className="text-xs font-medium text-slate-800 truncate">
+                              <span
+                                style={{
+                                  fontSize: "12px",
+                                  fontWeight: 600,
+                                  color: UI.text,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
                                 {log.details || "—"}
                               </span>
                             </div>
 
-                            <div className="flex items-center gap-3 text-xs text-slate-500 shrink-0">
-                              <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: "10px",
+                                fontSize: "11px",
+                                color: UI.muted,
+                                flexShrink: 0,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  background: "#F1F5F9",
+                                  color: "#334155",
+                                  fontWeight: 600,
+                                  padding: "2px 8px",
+                                  borderRadius: "6px",
+                                }}
+                              >
                                 {log.actorRole || "system"}
                               </span>
                               <span>{formatClock(log.createdAt || log.timestamp)}</span>
-                              <span className="text-[10px]">{expanded ? "▲" : "▼"}</span>
+                              <span>{expanded ? "▲" : "▼"}</span>
                             </div>
                           </button>
 
                           {expanded && (
-                            <div className="border-t border-slate-200/80 bg-[#FAF9FF] px-4 py-3 text-xs space-y-2.5">
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                            <div
+                              style={{
+                                borderTop: `1px solid ${UI.border}`,
+                                background: UI.softBg,
+                                padding: "12px 14px",
+                                fontSize: "12px",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  flexWrap: "wrap",
+                                  gap: "8px",
+                                  marginBottom: "10px",
+                                  color: "#475569",
+                                  fontSize: "11px",
+                                }}
+                              >
                                 <div>
                                   Patient: <strong>{log.patientName || "—"}</strong> · Actor:{" "}
                                   <strong>{log.actorId || "—"}</strong> · Visit:{" "}
                                   <strong>{rowVisitId || "—"}</strong>
                                 </div>
-                                <div className="flex items-center gap-2">
+                                <div style={{ display: "flex", gap: "8px" }}>
                                   {rowVisitId && (
                                     <button
                                       type="button"
@@ -702,7 +1112,16 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                                         setSelectedVisitId(rowVisitId);
                                         setOnlySelectedVisit(true);
                                       }}
-                                      className="rounded-lg bg-white border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-violet-700 hover:bg-violet-50"
+                                      style={{
+                                        padding: "4px 10px",
+                                        borderRadius: "7px",
+                                        border: `1px solid ${UI.border}`,
+                                        background: "#FFFFFF",
+                                        color: UI.purpleDark,
+                                        fontSize: "11px",
+                                        fontWeight: 600,
+                                        cursor: "pointer",
+                                      }}
                                     >
                                       Scope to visit
                                     </button>
@@ -710,14 +1129,34 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                                   <button
                                     type="button"
                                     onClick={() => handleCopyJson(rowKey, log)}
-                                    className="rounded-lg bg-white border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                                    style={{
+                                      padding: "4px 10px",
+                                      borderRadius: "7px",
+                                      border: `1px solid ${UI.border}`,
+                                      background: "#FFFFFF",
+                                      color: UI.text,
+                                      fontSize: "11px",
+                                      fontWeight: 600,
+                                      cursor: "pointer",
+                                    }}
                                   >
                                     {copiedId === rowKey ? "Copied" : "Copy JSON"}
                                   </button>
                                 </div>
                               </div>
 
-                              <pre className="rounded-xl bg-white border border-slate-200/90 p-3 text-[11px] text-slate-700 overflow-x-auto">
+                              <pre
+                                style={{
+                                  margin: 0,
+                                  background: "#FFFFFF",
+                                  border: `1px solid ${UI.border}`,
+                                  borderRadius: "10px",
+                                  padding: "10px 12px",
+                                  fontSize: "11px",
+                                  color: "#334155",
+                                  overflowX: "auto",
+                                }}
+                              >
                                 {JSON.stringify(log.metadata || log, null, 2)}
                               </pre>
                             </div>
@@ -729,61 +1168,137 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                 </div>
               )}
 
-              {/* 2. CONSENT & ZERO-STORAGE */}
+              {/* TAB 2: CONSENT & ZERO-STORAGE */}
               {activeTab === "consent" && (
-                <div className="space-y-4 text-xs">
+                <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
                   {!visit ? (
-                    <div className="rounded-2xl border border-dashed border-slate-200 py-10 text-center text-slate-500">
+                    <div
+                      style={{
+                        border: `1px dashed ${UI.border}`,
+                        borderRadius: "14px",
+                        padding: "40px 16px",
+                        textAlign: "center",
+                        fontSize: "13px",
+                        color: UI.muted,
+                      }}
+                    >
                       Select a consultation first.
                     </div>
                   ) : (
                     <>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <div className="rounded-xl border border-slate-200/90 bg-[#FAF9FF] p-3.5">
-                          <div className="text-[11px] font-medium text-slate-500">Doctor Consent</div>
-                          <div className="mt-1 text-sm font-bold text-slate-900">
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
+                          gap: "12px",
+                        }}
+                      >
+                        <div
+                          style={{
+                            padding: "14px",
+                            borderRadius: "12px",
+                            background: UI.softBg,
+                            border: `1px solid ${UI.borderSoft}`,
+                          }}
+                        >
+                          <div style={{ fontSize: "11px", color: UI.muted }}>Doctor Consent</div>
+                          <div style={{ fontSize: "15px", fontWeight: 700, marginTop: "4px" }}>
                             {visit.doctorConsent || "GRANTED"}
                           </div>
                         </div>
-                        <div className="rounded-xl border border-slate-200/90 bg-[#FAF9FF] p-3.5">
-                          <div className="text-[11px] font-medium text-slate-500">Patient Consent</div>
-                          <div className="mt-1 text-sm font-bold text-slate-900">
+                        <div
+                          style={{
+                            padding: "14px",
+                            borderRadius: "12px",
+                            background: UI.softBg,
+                            border: `1px solid ${UI.borderSoft}`,
+                          }}
+                        >
+                          <div style={{ fontSize: "11px", color: UI.muted }}>Patient Consent</div>
+                          <div style={{ fontSize: "15px", fontWeight: 700, marginTop: "4px" }}>
                             {visit.patientConsent || "PENDING"}
                           </div>
                         </div>
-                        <div className="rounded-xl border border-slate-200/90 bg-[#FAF9FF] p-3.5">
-                          <div className="text-[11px] font-medium text-slate-500">Effective State</div>
-                          <div className="mt-1 text-sm font-bold text-violet-700">
+                        <div
+                          style={{
+                            padding: "14px",
+                            borderRadius: "12px",
+                            background: UI.softBg,
+                            border: `1px solid ${UI.borderSoft}`,
+                          }}
+                        >
+                          <div style={{ fontSize: "11px", color: UI.muted }}>Effective State</div>
+                          <div
+                            style={{
+                              fontSize: "15px",
+                              fontWeight: 700,
+                              color: UI.purpleDark,
+                              marginTop: "4px",
+                            }}
+                          >
                             {visit.consentStatus || "PENDING"}
                           </div>
                         </div>
                       </div>
 
-                      <div className="rounded-2xl border border-slate-200/90 p-4 space-y-3.5">
-                        <div className="font-bold text-slate-900">Consent State Controls</div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div className="space-y-1">
-                            <label className="block text-[11px] font-semibold text-slate-600">
+                      <div
+                        style={{
+                          padding: "16px",
+                          borderRadius: "14px",
+                          border: `1px solid ${UI.border}`,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "14px",
+                        }}
+                      >
+                        <div style={{ fontSize: "13px", fontWeight: 700, color: UI.text }}>
+                          Consent State Controls
+                        </div>
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+                            gap: "12px",
+                          }}
+                        >
+                          <div>
+                            <label
+                              style={{
+                                display: "block",
+                                fontSize: "11px",
+                                fontWeight: 600,
+                                color: "#475569",
+                                marginBottom: "6px",
+                              }}
+                            >
                               Doctor Consent
                             </label>
                             <select
                               value={docConsentDraft}
                               onChange={(e) => setDocConsentDraft(e.target.value)}
-                              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium"
+                              style={inputStyle}
                             >
                               <option value="GRANTED">GRANTED</option>
                               <option value="PENDING">PENDING</option>
                               <option value="REVOKED">REVOKED</option>
                             </select>
                           </div>
-                          <div className="space-y-1">
-                            <label className="block text-[11px] font-semibold text-slate-600">
+                          <div>
+                            <label
+                              style={{
+                                display: "block",
+                                fontSize: "11px",
+                                fontWeight: 600,
+                                color: "#475569",
+                                marginBottom: "6px",
+                              }}
+                            >
                               Patient Consent
                             </label>
                             <select
                               value={patConsentDraft}
                               onChange={(e) => setPatConsentDraft(e.target.value)}
-                              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium"
+                              style={inputStyle}
                             >
                               <option value="GRANTED">GRANTED</option>
                               <option value="PENDING">PENDING</option>
@@ -792,12 +1307,21 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap gap-2 pt-1">
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
                           <button
                             type="button"
                             disabled={busyKey === "consent"}
                             onClick={() => handleApplyConsent()}
-                            className="rounded-xl bg-[#6D28D9] hover:bg-violet-800 text-white font-semibold px-4 py-2 text-xs disabled:opacity-50 transition"
+                            style={{
+                              padding: "9px 16px",
+                              borderRadius: "10px",
+                              border: "none",
+                              background: UI.purpleDark,
+                              color: "#FFFFFF",
+                              fontSize: "12px",
+                              fontWeight: 600,
+                              cursor: "pointer",
+                            }}
                           >
                             {busyKey === "consent" ? "Saving..." : "Apply Selected Consent"}
                           </button>
@@ -805,7 +1329,16 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                             type="button"
                             disabled={busyKey === "consent"}
                             onClick={() => handleApplyConsent("GRANTED", "GRANTED")}
-                            className="rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold px-3.5 py-2 text-xs disabled:opacity-50 transition"
+                            style={{
+                              padding: "9px 14px",
+                              borderRadius: "10px",
+                              border: "1px solid #BBF7D0",
+                              background: "#F0FDF4",
+                              color: UI.greenText,
+                              fontSize: "12px",
+                              fontWeight: 600,
+                              cursor: "pointer",
+                            }}
                           >
                             Grant Dual Consent
                           </button>
@@ -813,7 +1346,16 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                             type="button"
                             disabled={busyKey === "consent"}
                             onClick={() => handleApplyConsent("GRANTED", "REVOKED")}
-                            className="rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold px-3.5 py-2 text-xs disabled:opacity-50 transition"
+                            style={{
+                              padding: "9px 14px",
+                              borderRadius: "10px",
+                              border: "1px solid #FECDD3",
+                              background: "#FFF1F2",
+                              color: UI.roseText,
+                              fontSize: "12px",
+                              fontWeight: 600,
+                              cursor: "pointer",
+                            }}
                           >
                             Revoke &amp; Purge Session
                           </button>
@@ -824,31 +1366,58 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                 </div>
               )}
 
-              {/* 3. SOAP & FLAGS EDITOR */}
+              {/* TAB 3: SOAP & FLAGS */}
               {activeTab === "soap" && (
-                <div className="space-y-4 text-xs">
+                <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
                   {!visit ? (
-                    <div className="rounded-2xl border border-dashed border-slate-200 py-10 text-center text-slate-500">
+                    <div
+                      style={{
+                        border: `1px dashed ${UI.border}`,
+                        borderRadius: "14px",
+                        padding: "40px 16px",
+                        textAlign: "center",
+                        fontSize: "13px",
+                        color: UI.muted,
+                      }}
+                    >
                       Select a consultation first.
                     </div>
                   ) : (
                     <>
                       {flags.length > 0 && (
-                        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 space-y-2">
-                          <div className="font-bold text-amber-900">Verification Flags</div>
-                          <div className="space-y-1.5">
+                        <div
+                          style={{
+                            padding: "14px",
+                            borderRadius: "12px",
+                            background: UI.amberBg,
+                            border: "1px solid #FDE68A",
+                            color: UI.amberText,
+                            fontSize: "12px",
+                          }}
+                        >
+                          <div style={{ fontWeight: 700, marginBottom: "8px" }}>
+                            Verification Flags
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                             {flags.map((flag, i) => {
-                              const label = typeof flag === "string" ? flag : flag.message || flag.field || `Flag ${i + 1}`;
-                              const checked = Boolean(verifiedFlags[i]);
+                              const label =
+                                typeof flag === "string"
+                                  ? flag
+                                  : flag.message || flag.field || `Flag ${i + 1}`;
                               return (
-                                <label key={i} className="flex items-center gap-2 text-amber-900 cursor-pointer">
+                                <label
+                                  key={i}
+                                  style={{ display: "flex", alignItems: "center", gap: "8px" }}
+                                >
                                   <input
                                     type="checkbox"
-                                    checked={checked}
+                                    checked={Boolean(verifiedFlags[i])}
                                     onChange={(e) =>
-                                      setVerifiedFlags((prev) => ({ ...prev, [i]: e.target.checked }))
+                                      setVerifiedFlags((prev) => ({
+                                        ...prev,
+                                        [i]: e.target.checked,
+                                      }))
                                     }
-                                    className="rounded border-amber-300 text-[#6D28D9]"
                                   />
                                   <span>{label}</span>
                                 </label>
@@ -858,10 +1427,25 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                         </div>
                       )}
 
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+                          gap: "12px",
+                        }}
+                      >
                         {["subjective", "objective", "assessment", "plan"].map((sec) => (
-                          <div key={sec} className="space-y-1">
-                            <label className="block text-[11px] font-bold uppercase tracking-wide text-slate-600">
+                          <div key={sec}>
+                            <label
+                              style={{
+                                display: "block",
+                                fontSize: "11px",
+                                fontWeight: 700,
+                                textTransform: "uppercase",
+                                color: "#475569",
+                                marginBottom: "6px",
+                              }}
+                            >
                               {sec}
                             </label>
                             <textarea
@@ -870,30 +1454,48 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                               onChange={(e) =>
                                 setSoapDraft((prev) => ({ ...prev, [sec]: e.target.value }))
                               }
-                              className="w-full rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-900 focus:border-violet-500 focus:outline-none"
+                              style={{ ...inputStyle, resize: "vertical" }}
                             />
                           </div>
                         ))}
                       </div>
 
-                      <div className="space-y-1">
-                        <label className="block text-[11px] font-bold uppercase tracking-wide text-slate-600">
+                      <div>
+                        <label
+                          style={{
+                            display: "block",
+                            fontSize: "11px",
+                            fontWeight: 700,
+                            textTransform: "uppercase",
+                            color: "#475569",
+                            marginBottom: "6px",
+                          }}
+                        >
                           Patient Summary
                         </label>
                         <textarea
                           rows={2}
                           value={summaryDraft}
                           onChange={(e) => setSummaryDraft(e.target.value)}
-                          className="w-full rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-900 focus:border-violet-500 focus:outline-none"
+                          style={{ ...inputStyle, resize: "vertical" }}
                         />
                       </div>
 
-                      <div className="flex flex-wrap gap-2 pt-1">
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
                         <button
                           type="button"
                           disabled={busyKey === "gen-soap"}
                           onClick={handleRegenerateSoap}
-                          className="rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 font-semibold px-3.5 py-2 text-xs disabled:opacity-50 transition"
+                          style={{
+                            padding: "9px 14px",
+                            borderRadius: "10px",
+                            border: `1px solid ${UI.border}`,
+                            background: "#FFFFFF",
+                            color: UI.text,
+                            fontSize: "12px",
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
                         >
                           {busyKey === "gen-soap" ? "Generating..." : "Regenerate Draft"}
                         </button>
@@ -901,7 +1503,16 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                           type="button"
                           disabled={busyKey === "save-soap"}
                           onClick={() => handleSaveSoap(false)}
-                          className="rounded-xl border border-violet-200 bg-violet-50 hover:bg-violet-100 text-violet-700 font-semibold px-3.5 py-2 text-xs disabled:opacity-50 transition"
+                          style={{
+                            padding: "9px 14px",
+                            borderRadius: "10px",
+                            border: "1px solid #DDD6FE",
+                            background: UI.softBg,
+                            color: UI.purpleDark,
+                            fontSize: "12px",
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
                         >
                           {busyKey === "save-soap" ? "Saving..." : "Save Draft"}
                         </button>
@@ -909,7 +1520,16 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                           type="button"
                           disabled={busyKey === "approve-soap"}
                           onClick={() => handleSaveSoap(true)}
-                          className="rounded-xl bg-[#6D28D9] hover:bg-violet-800 text-white font-semibold px-4 py-2 text-xs disabled:opacity-50 transition"
+                          style={{
+                            padding: "9px 16px",
+                            borderRadius: "10px",
+                            border: "none",
+                            background: UI.purpleDark,
+                            color: "#FFFFFF",
+                            fontSize: "12px",
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
                         >
                           {busyKey === "approve-soap" ? "Approving..." : "Approve SOAP"}
                         </button>
@@ -919,39 +1539,73 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                 </div>
               )}
 
-              {/* 4. LIVE SSE */}
+              {/* TAB 4: LIVE SSE */}
               {activeTab === "sse" && (
-                <div className="space-y-3 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap gap-1.5">
-                      {["ALL", ...SSE_EVENTS].map((evName) => (
-                        <button
-                          key={evName}
-                          type="button"
-                          onClick={() => setSseFilter(evName)}
-                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold border transition ${
-                            sseFilter === evName
-                              ? "border-[#6D28D9] bg-[#6D28D9] text-white"
-                              : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-                          }`}
-                        >
-                          {evName}
-                        </button>
-                      ))}
+                <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: "8px",
+                    }}
+                  >
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                      {["ALL", ...SSE_EVENTS].map((evName) => {
+                        const active = sseFilter === evName;
+                        return (
+                          <button
+                            key={evName}
+                            type="button"
+                            onClick={() => setSseFilter(evName)}
+                            style={{
+                              padding: "6px 10px",
+                              borderRadius: "8px",
+                              border: `1px solid ${active ? UI.purpleDark : UI.border}`,
+                              background: active ? UI.purpleDark : "#FFFFFF",
+                              color: active ? "#FFFFFF" : "#475569",
+                              fontSize: "11px",
+                              fontWeight: 600,
+                              cursor: "pointer",
+                            }}
+                          >
+                            {evName}
+                          </button>
+                        );
+                      })}
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div style={{ display: "flex", gap: "8px" }}>
                       <button
                         type="button"
                         onClick={() => setSsePaused((p) => !p)}
-                        className="rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-3 py-1.5 text-[11px] font-semibold text-slate-700"
+                        style={{
+                          padding: "6px 12px",
+                          borderRadius: "8px",
+                          border: `1px solid ${UI.border}`,
+                          background: "#FFFFFF",
+                          color: UI.text,
+                          fontSize: "11px",
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
                       >
                         {ssePaused ? "Resume" : "Pause"}
                       </button>
                       <button
                         type="button"
                         onClick={() => setSseItems([])}
-                        className="rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-3 py-1.5 text-[11px] font-semibold text-slate-700"
+                        style={{
+                          padding: "6px 12px",
+                          borderRadius: "8px",
+                          border: `1px solid ${UI.border}`,
+                          background: "#FFFFFF",
+                          color: UI.text,
+                          fontSize: "11px",
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
                       >
                         Clear
                       </button>
@@ -959,23 +1613,74 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
                   </div>
 
                   {visibleSse.length === 0 ? (
-                    <div className="rounded-2xl border border-dashed border-slate-200 py-10 text-center text-slate-500">
+                    <div
+                      style={{
+                        border: `1px dashed ${UI.border}`,
+                        borderRadius: "14px",
+                        padding: "40px 16px",
+                        textAlign: "center",
+                        fontSize: "13px",
+                        color: UI.muted,
+                      }}
+                    >
                       No SSE stream events received yet for this visit.
                     </div>
                   ) : (
-                    <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "8px",
+                        maxHeight: "420px",
+                        overflowY: "auto",
+                      }}
+                    >
                       {visibleSse.map((item) => (
                         <div
                           key={item.id}
-                          className="rounded-xl border border-slate-200/90 bg-[#FAF9FF] p-3 space-y-1.5"
+                          style={{
+                            padding: "12px",
+                            borderRadius: "12px",
+                            border: `1px solid ${UI.border}`,
+                            background: UI.softBg,
+                          }}
                         >
-                          <div className="flex items-center justify-between">
-                            <span className="rounded-full bg-violet-100 text-violet-700 px-2.5 py-0.5 text-[10px] font-bold">
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              marginBottom: "8px",
+                            }}
+                          >
+                            <span
+                              style={{
+                                background: UI.purpleSoft,
+                                color: UI.purpleText,
+                                fontSize: "10px",
+                                fontWeight: 700,
+                                padding: "2px 9px",
+                                borderRadius: "999px",
+                              }}
+                            >
                               {item.eventName}
                             </span>
-                            <span className="text-[11px] text-slate-500">{formatClock(item.time)}</span>
+                            <span style={{ fontSize: "11px", color: UI.muted }}>
+                              {formatClock(item.time)}
+                            </span>
                           </div>
-                          <pre className="rounded-lg bg-white border border-slate-200/80 p-2.5 text-[11px] text-slate-700 overflow-x-auto">
+                          <pre
+                            style={{
+                              margin: 0,
+                              background: "#FFFFFF",
+                              border: `1px solid ${UI.border}`,
+                              borderRadius: "8px",
+                              padding: "10px",
+                              fontSize: "11px",
+                              color: "#334155",
+                              overflowX: "auto",
+                            }}
+                          >
                             {typeof item.data === "string"
                               ? item.data
                               : JSON.stringify(item.data, null, 2)}
@@ -989,7 +1694,7 @@ export default function AdminAuditPage({ onSwitchToDoctor, onOpenVisit }) {
             </div>
           </section>
         </div>
-      </main>
+      </div>
     </div>
   );
 }
