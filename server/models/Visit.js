@@ -101,6 +101,10 @@ const visitSchema = new mongoose.Schema(
       default: "",
       index: true,
     },
+    callActive: {
+      type: Boolean,
+      default: false,
+    },
     patientId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Patient",
