@@ -12,9 +12,18 @@ const upload = multer({
   limits: { fileSize: 15 * 1024 * 1024 },
 });
 
+function isValidObjectId(id) {
+  return typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
+}
+
 async function writePatientAudit({ visit, actorId = "", action, details = "", metadata = {} }) {
+  const visitObjectId =
+    visit?._id && isValidObjectId(String(visit._id))
+      ? new mongoose.Types.ObjectId(String(visit._id))
+      : null;
+
   await AuditLog.create({
-    visitId: visit?._id || null,
+    visitId: visitObjectId,
     patientId: visit?.patientId || null,
     patientName: visit?.patientName || "",
     actorId: String(actorId || ""),
@@ -34,9 +43,99 @@ function getCallIdForVisit(visit) {
   return visit?.callId || `call_${String(visit._id)}`;
 }
 
+// Live Server-Sent Events (SSE) stream for patient portal
+router.get("/visits/:visitId/stream", async (req, res, next) => {
+  try {
+    if (!isValidObjectId(req.params.visitId)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
+    const visit = await Visit.findById(req.params.visitId).lean();
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+
+    const callId = getCallIdForVisit(visit);
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    const sendEvent = (eventName, payload) => {
+      res.write(`event: ${eventName}\n`);
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const currentSession = callSessionManager.getSessionByCallId(callId);
+    sendEvent("connected", {
+      visitId: String(visit._id),
+      callId,
+      consentStatus: visit.consentStatus,
+      doctorConsent: visit.doctorConsent,
+      patientConsent: visit.patientConsent,
+      status: visit.status,
+      subtitles: currentSession ? currentSession.subtitles : [],
+      patientSummary: visit.status === "APPROVED" ? visit.patientSummary : "",
+    });
+
+    const onSubtitle = (payload) => {
+      if (payload?.callId !== callId) return;
+      sendEvent("subtitle", {
+        visitId: String(visit._id),
+        callId,
+        subtitle: payload.subtitle,
+        dialogueTurn: payload.dialogueTurn,
+        detectedLanguages: payload.detectedLanguages,
+      });
+    };
+
+    const onConsentRevoked = (payload) => {
+      if (payload?.callId !== callId) return;
+      sendEvent("dataPurged", {
+        visitId: String(visit._id),
+        callId,
+        reason: payload.reason || "consent_revoked",
+        purgedAt: payload.purgedAt || Date.now(),
+      });
+    };
+
+    const onSessionEnded = (snapshot) => {
+      if (snapshot?.callId !== callId) return;
+      sendEvent("sessionEnded", {
+        visitId: String(visit._id),
+        callId,
+        endReason: snapshot.endReason || "ended",
+      });
+    };
+
+    callSessionManager.on("subtitle", onSubtitle);
+    callSessionManager.on("consentRevoked", onConsentRevoked);
+    callSessionManager.on("sessionEnded", onSessionEnded);
+
+    const heartbeat = setInterval(() => {
+      res.write(": keepalive\n\n");
+    }, 25000);
+
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      callSessionManager.off("subtitle", onSubtitle);
+      callSessionManager.off("consentRevoked", onConsentRevoked);
+      callSessionManager.off("sessionEnded", onSessionEnded);
+      res.end();
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Get visit context, consent state, signaling, and live subtitles for patient portal
 router.get("/visits/:visitId", async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.visitId)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.visitId).lean();
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
@@ -69,6 +168,10 @@ router.get("/visits/:visitId", async (req, res, next) => {
 // Patient grants or revokes consent (revoking purges active CallSession & stored visit data)
 router.post("/visits/:visitId/consent", async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.visitId)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.visitId);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
@@ -98,7 +201,15 @@ router.post("/visits/:visitId/consent", async (req, res, next) => {
         verifyFlags: [],
       };
       visit.patientSummary = "";
-      callSessionManager.purgeSessionData(getCallIdForVisit(visit), "patient_consent_revoked");
+
+      const callId = getCallIdForVisit(visit);
+      callSessionManager.purgeSessionData(callId, "patient_consent_revoked");
+      callSessionManager.emit("consentRevoked", {
+        visitId: String(visit._id),
+        callId,
+        reason: "patient_consent_revoked",
+        purgedAt: Date.now(),
+      });
       await visit.save();
 
       await writePatientAudit({
@@ -136,6 +247,10 @@ router.post("/visits/:visitId/consent", async (req, res, next) => {
 // Patient WebRTC signaling (answer, ice-candidate, hangup)
 router.post("/visits/:visitId/signal", async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.visitId)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.visitId);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
@@ -182,6 +297,10 @@ router.post("/visits/:visitId/signal", async (req, res, next) => {
 // Patient audio chunk upload -> tagged as speaker: "Patient", portalRole: "patient"
 router.post("/visits/:visitId/audio-chunk", upload.single("audio"), async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.visitId)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.visitId);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
@@ -203,7 +322,7 @@ router.post("/visits/:visitId/audio-chunk", upload.single("audio"), async (req, 
     }
 
     const patient =
-      visit.patientId && mongoose.Types.ObjectId.isValid(String(visit.patientId))
+      visit.patientId && isValidObjectId(String(visit.patientId))
         ? await Patient.findById(visit.patientId).lean()
         : {};
 

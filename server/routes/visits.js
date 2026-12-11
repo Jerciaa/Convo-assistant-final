@@ -12,6 +12,10 @@ const upload = multer({
   limits: { fileSize: 15 * 1024 * 1024 },
 });
 
+function isValidObjectId(id) {
+  return typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
+}
+
 async function writeAuditLog({
   visit,
   actorId = "",
@@ -22,7 +26,7 @@ async function writeAuditLog({
 }) {
   if (!action) return;
   const visitObjectId =
-    visit?._id && mongoose.Types.ObjectId.isValid(String(visit._id))
+    visit?._id && isValidObjectId(String(visit._id))
       ? new mongoose.Types.ObjectId(String(visit._id))
       : null;
 
@@ -59,7 +63,7 @@ function hasDualConsent(visit) {
 router.get("/", async (req, res, next) => {
   try {
     const filter = {};
-    if (req.query.patientId && mongoose.Types.ObjectId.isValid(req.query.patientId)) {
+    if (req.query.patientId && isValidObjectId(String(req.query.patientId))) {
       filter.patientId = req.query.patientId;
     }
     if (req.query.status) {
@@ -73,9 +77,129 @@ router.get("/", async (req, res, next) => {
   }
 });
 
+// Must stay BEFORE router.get("/:id", ...) so "patients" is never cast as a Visit ObjectId
+router.get("/patients", async (_req, res, next) => {
+  try {
+    const patients = await Patient.find({}).sort({ name: 1 }).limit(200).lean();
+    res.json({ patients });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Live Server-Sent Events (SSE) stream for a doctor's visit session
+router.get("/:id/stream", async (req, res, next) => {
+  try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
+    const visit = await Visit.findById(req.params.id).lean();
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+
+    const callId = getCallIdForVisit(visit);
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    const sendEvent = (eventName, payload) => {
+      res.write(`event: ${eventName}\n`);
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const currentSession = callSessionManager.getSessionByCallId(callId);
+    sendEvent("connected", {
+      visitId: String(visit._id),
+      callId,
+      session: currentSession ? currentSession.getSnapshot() : null,
+      consentStatus: visit.consentStatus,
+      status: visit.status,
+    });
+
+    const attachSessionPurgeListener = (session) => {
+      if (!session || typeof session.on !== "function") return () => {};
+      const onPurged = (purgePayload) => {
+        sendEvent("dataPurged", {
+          visitId: String(visit._id),
+          callId,
+          ...purgePayload,
+        });
+      };
+      session.on("dataPurged", onPurged);
+      return () => session.off("dataPurged", onPurged);
+    };
+
+    let detachPurge = attachSessionPurgeListener(currentSession);
+
+    const onSessionCreated = (snapshot) => {
+      if (snapshot?.callId !== callId) return;
+      detachPurge();
+      const createdSession = callSessionManager.getSessionByCallId(callId);
+      detachPurge = attachSessionPurgeListener(createdSession);
+      sendEvent("sessionCreated", { visitId: String(visit._id), session: snapshot });
+    };
+
+    const onSubtitle = (payload) => {
+      if (payload?.callId !== callId) return;
+      sendEvent("subtitle", { visitId: String(visit._id), ...payload });
+    };
+
+    const onSoapGenerated = (payload) => {
+      if (payload?.callId !== callId) return;
+      sendEvent("soapGenerated", { visitId: String(visit._id), ...payload });
+    };
+
+    const onConsentRevoked = (payload) => {
+      if (payload?.callId !== callId) return;
+      sendEvent("dataPurged", {
+        visitId: String(visit._id),
+        callId,
+        reason: payload.reason || "consent_revoked",
+        purgedAt: payload.purgedAt || Date.now(),
+      });
+    };
+
+    const onSessionEnded = (snapshot) => {
+      if (snapshot?.callId !== callId) return;
+      sendEvent("sessionEnded", { visitId: String(visit._id), session: snapshot });
+    };
+
+    callSessionManager.on("sessionCreated", onSessionCreated);
+    callSessionManager.on("subtitle", onSubtitle);
+    callSessionManager.on("soapGenerated", onSoapGenerated);
+    callSessionManager.on("consentRevoked", onConsentRevoked);
+    callSessionManager.on("sessionEnded", onSessionEnded);
+
+    const heartbeat = setInterval(() => {
+      res.write(": keepalive\n\n");
+    }, 25000);
+
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      detachPurge();
+      callSessionManager.off("sessionCreated", onSessionCreated);
+      callSessionManager.off("subtitle", onSubtitle);
+      callSessionManager.off("soapGenerated", onSoapGenerated);
+      callSessionManager.off("consentRevoked", onConsentRevoked);
+      callSessionManager.off("sessionEnded", onSessionEnded);
+      res.end();
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Get a single visit + live CallSession snapshot
 router.get("/:id", async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.id);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
@@ -104,7 +228,7 @@ router.post("/", async (req, res, next) => {
     } = req.body || {};
 
     const patient =
-      patientId && mongoose.Types.ObjectId.isValid(patientId)
+      patientId && isValidObjectId(String(patientId))
         ? await Patient.findById(patientId).lean()
         : null;
 
@@ -160,6 +284,10 @@ router.post("/", async (req, res, next) => {
 // WebRTC call signaling (offer, answer, ice-candidate, hangup)
 router.post("/:id/signal", async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.id);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
@@ -225,6 +353,10 @@ router.post("/:id/signal", async (req, res, next) => {
 // Update doctor/patient consent; immediately purges session & visit transcript data if revoked
 router.patch("/:id/consent", async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.id);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
@@ -253,7 +385,14 @@ router.patch("/:id/consent", async (req, res, next) => {
       visit.patientSummary = "";
       visit.aiFallbackUsed = false;
 
-      callSessionManager.purgeSessionData(getCallIdForVisit(visit), "consent_revoked");
+      const callId = getCallIdForVisit(visit);
+      callSessionManager.purgeSessionData(callId, "consent_revoked");
+      callSessionManager.emit("consentRevoked", {
+        visitId: String(visit._id),
+        callId,
+        reason: "consent_revoked",
+        purgedAt: Date.now(),
+      });
       await visit.save();
 
       await writeAuditLog({
@@ -288,6 +427,10 @@ router.patch("/:id/consent", async (req, res, next) => {
 // Ingest speaker-labeled audio chunk ("Doctor" or "Patient") into CallSession
 router.post("/:id/audio-chunk", upload.single("audio"), async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.id);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
@@ -304,13 +447,16 @@ router.post("/:id/audio-chunk", upload.single("audio"), async (req, res, next) =
     }
 
     const speaker = req.body?.speaker || req.body?.role || "Doctor";
-    const portalRole = req.body?.portalRole || (String(speaker).toLowerCase() === "patient" ? "patient" : "doctor");
+    const portalRole =
+      req.body?.portalRole ||
+      (String(speaker).toLowerCase() === "patient" ? "patient" : "doctor");
     const targetLanguage = req.body?.targetLanguage || visit.targetLanguage || "en-IN";
     const audioSeconds = Number(req.body?.audioSeconds || 3.5);
 
-    const patient = visit.patientId
-      ? await Patient.findById(visit.patientId).lean()
-      : {};
+    const patient =
+      visit.patientId && isValidObjectId(String(visit.patientId))
+        ? await Patient.findById(visit.patientId).lean()
+        : {};
 
     const session = callSessionManager.getOrCreateSession({
       sessionId: `sess_${String(visit._id)}`,
@@ -364,6 +510,10 @@ router.post("/:id/audio-chunk", upload.single("audio"), async (req, res, next) =
 // Generate grounded SOAP note from active CallSession or persisted visit transcript
 router.post("/:id/generate-soap", async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.id);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
@@ -375,9 +525,10 @@ router.post("/:id/generate-soap", async (req, res, next) => {
       });
     }
 
-    const patient = visit.patientId
-      ? await Patient.findById(visit.patientId).lean()
-      : {};
+    const patient =
+      visit.patientId && isValidObjectId(String(visit.patientId))
+        ? await Patient.findById(visit.patientId).lean()
+        : {};
 
     const session = callSessionManager.getSessionByCallId(getCallIdForVisit(visit));
     const transcript =
@@ -440,6 +591,10 @@ router.post("/:id/generate-soap", async (req, res, next) => {
 // Approve or edit SOAP note for doctor sign-off
 router.patch("/:id/soap", async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
     const visit = await Visit.findById(req.params.id);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
