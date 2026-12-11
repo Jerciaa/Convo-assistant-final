@@ -1,5 +1,20 @@
 import mongoose from "mongoose";
 
+if (!mongoose.models.User) {
+  mongoose.model(
+    "User",
+    new mongoose.Schema(
+      {
+        name: { type: String, default: "" },
+        email: { type: String, default: "" },
+        role: { type: String, default: "doctor" },
+        specialty: { type: String, default: "" },
+      },
+      { strict: false, timestamps: true }
+    )
+  );
+}
+
 const SubtitleTurnSchema = new mongoose.Schema(
   {
     speaker: { type: String, default: "Doctor" },
@@ -88,4 +103,4 @@ const VisitSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-export default mongoose.model("Visit", VisitSchema);
+export default mongoose.models.Visit || mongoose.model("Visit", VisitSchema);
