@@ -87,6 +87,14 @@ function hasDualConsent(visit) {
   );
 }
 
+function deriveCallStatus(visit) {
+  const sig = visit?.signaling || {};
+  if (!visit?.callActive) return "IDLE";
+  if (sig.answer) return "CONNECTED";
+  if (sig.offer) return "RINGING";
+  return "RINGING";
+}
+
 function serializeVisitForClient(visitDoc) {
   const v =
     visitDoc && typeof visitDoc.toObject === "function"
@@ -106,9 +114,12 @@ function serializeVisitForClient(visitDoc) {
     .map((item) => item.candidate)
     .filter(Boolean);
 
+  const callActive = Boolean(v.callActive);
+
   return {
     ...v,
-    callActive: Boolean(v.callActive),
+    callActive,
+    callStatus: deriveCallStatus({ ...v, callActive, signaling: sig }),
     webrtcOffer: sig.offer || null,
     webrtcAnswer: sig.answer || null,
     doctorIceCandidates,
@@ -124,6 +135,7 @@ async function handleSignalingAction(visit, { type, payload, role = "doctor", ac
 
   if (normalizedType === "offer") {
     visit.signaling.offer = payload;
+    visit.signaling.answer = null;
     visit.callActive = true;
     callSessionManager.getOrCreateSession({
       sessionId: `sess_${String(visit._id)}`,
@@ -143,11 +155,13 @@ async function handleSignalingAction(visit, { type, payload, role = "doctor", ac
         createdAt: new Date(),
       });
     }
-  } else if (normalizedType === "hangup" || normalizedType === "end") {
+  } else if (normalizedType === "hangup" || normalizedType === "end" || normalizedType === "decline") {
     visit.callActive = false;
+    visit.signaling.offer = null;
+    visit.signaling.answer = null;
     const session = callSessionManager.getSessionByCallId(callId);
     if (session) {
-      callSessionManager.endSession(session.sessionId, "call_hangup");
+      callSessionManager.endSession(session.sessionId, `call_${normalizedType}`);
     }
     if (visit.status === "IN_PROGRESS") {
       visit.status = "PENDING_REVIEW";
@@ -328,17 +342,20 @@ router.get("/:id", async (req, res, next) => {
   }
 });
 
-// Create a visit and initialize an active CallSession
+// Create a visit and initialize an active CallSession (consent starts PENDING unless explicitly granted)
 router.post("/", async (req, res, next) => {
   try {
     const {
       patientId,
       visitType = "Primary Care Follow-up",
       targetLanguage = "en-IN",
-      doctorConsent = "GRANTED",
+      doctorConsent = "PENDING",
       patientConsent = "PENDING",
       actorId = "",
     } = req.body || {};
+
+    const normalizedDoctorConsent = String(doctorConsent || "PENDING").toUpperCase();
+    const normalizedPatientConsent = String(patientConsent || "PENDING").toUpperCase();
 
     const patient =
       patientId && isValidObjectId(String(patientId))
@@ -350,9 +367,9 @@ router.post("/", async (req, res, next) => {
     }
 
     const consentStatus =
-      doctorConsent === "GRANTED" && patientConsent === "GRANTED"
+      normalizedDoctorConsent === "GRANTED" && normalizedPatientConsent === "GRANTED"
         ? "GRANTED"
-        : doctorConsent === "REVOKED" || patientConsent === "REVOKED"
+        : normalizedDoctorConsent === "REVOKED" || normalizedPatientConsent === "REVOKED"
           ? "REVOKED"
           : "PENDING";
 
@@ -361,9 +378,10 @@ router.post("/", async (req, res, next) => {
       patientName: patient?.name || req.body?.patientName || "Patient",
       visitType,
       targetLanguage,
-      doctorConsent,
-      patientConsent,
+      doctorConsent: normalizedDoctorConsent,
+      patientConsent: normalizedPatientConsent,
       consentStatus,
+      callActive: false,
       status: "IN_PROGRESS",
       signaling: { offer: null, answer: null, iceCandidates: [] },
     });
@@ -398,7 +416,71 @@ router.post("/", async (req, res, next) => {
   }
 });
 
-// WebRTC call signaling (offer, answer, ice-candidate, hangup)
+// Withdraw & purge visit data (supports POST /api/visits/:id/withdraw)
+router.post("/:id/withdraw", async (req, res, next) => {
+  try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+
+    const visit = await Visit.findById(req.params.id);
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+
+    const actorId = req.body?.actorId || "";
+    const actorRole = req.body?.actorRole || "doctor";
+
+    visit.doctorConsent = "REVOKED";
+    visit.patientConsent = "REVOKED";
+    visit.consentStatus = "REVOKED";
+    visit.callActive = false;
+    visit.transcript = "";
+    visit.dialogueSummary = "";
+    visit.subtitles = [];
+    visit.dialogues = [];
+    visit.detectedLanguages = [];
+    visit.soapDraft = {
+      subjective: "",
+      objective: "",
+      assessment: "",
+      plan: "",
+      verifyFlags: [],
+    };
+    visit.patientSummary = "";
+    visit.aiFallbackUsed = false;
+    visit.signaling = { offer: null, answer: null, iceCandidates: [] };
+
+    const callId = getCallIdForVisit(visit);
+    callSessionManager.purgeSessionData(callId, "visit_withdrawn_and_purged");
+    callSessionManager.emit("consentRevoked", {
+      visitId: String(visit._id),
+      callId,
+      reason: "visit_withdrawn_and_purged",
+      purgedAt: Date.now(),
+    });
+
+    await visit.save();
+
+    await writeAuditLog({
+      visit,
+      actorId,
+      actorRole,
+      action: "VISIT_WITHDRAWN_PURGED",
+      details: "Consent withdrawn and all live/stored visit transcript and SOAP data purged",
+    });
+
+    res.json({
+      ok: true,
+      purged: true,
+      visit: serializeVisitForClient(visit),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// WebRTC call signaling (offer, answer, ice-candidate, hangup, decline)
 router.post("/:id/signal", async (req, res, next) => {
   try {
     if (!isValidObjectId(req.params.id)) {
@@ -512,10 +594,12 @@ router.patch("/:id/consent", async (req, res, next) => {
 
     if (isRevoked) {
       visit.consentStatus = "REVOKED";
+      visit.callActive = false;
       visit.transcript = "";
       visit.dialogueSummary = "";
       visit.subtitles = [];
       visit.dialogues = [];
+      visit.detectedLanguages = [];
       visit.soapDraft = {
         subjective: "",
         objective: "",
@@ -525,6 +609,7 @@ router.patch("/:id/consent", async (req, res, next) => {
       };
       visit.patientSummary = "";
       visit.aiFallbackUsed = false;
+      visit.signaling = { offer: null, answer: null, iceCandidates: [] };
 
       const callId = getCallIdForVisit(visit);
       callSessionManager.purgeSessionData(callId, "consent_revoked");

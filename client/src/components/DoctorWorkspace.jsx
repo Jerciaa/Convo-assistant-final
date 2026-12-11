@@ -88,7 +88,7 @@ export default function DoctorWorkspace({ doctor }) {
   const [targetLanguage, setTargetLanguage] = useState("en-IN");
   const [subtitleMode, setSubtitleMode] = useState("codemix");
   const [isRecording, setIsRecording] = useState(false);
-  const [inVoiceCall, setInVoiceCall] = useState(false);
+  const [callPhase, setCallPhase] = useState("idle");
   const [busyAction, setBusyAction] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
@@ -112,15 +112,15 @@ export default function DoctorWorkspace({ doctor }) {
   const appliedCandidateCountRef = useRef(0);
   const queuedCandidatesRef = useRef([]);
   const activeVisitIdRef = useRef("");
-  const inVoiceCallRef = useRef(false);
+  const callPhaseRef = useRef("idle");
 
   useEffect(() => {
     activeVisitIdRef.current = activeVisit?._id || "";
   }, [activeVisit?._id]);
 
   useEffect(() => {
-    inVoiceCallRef.current = inVoiceCall;
-  }, [inVoiceCall]);
+    callPhaseRef.current = callPhase;
+  }, [callPhase]);
 
   const stopRecordingStream = useCallback(() => {
     setIsRecording(false);
@@ -157,7 +157,7 @@ export default function DoctorWorkspace({ doctor }) {
     appliedAnswerRef.current = "";
     appliedCandidateCountRef.current = 0;
     queuedCandidatesRef.current = [];
-    setInVoiceCall(false);
+    setCallPhase("idle");
   }, []);
 
   const sendDoctorSignal = useCallback(async (visitId, type, payload = null) => {
@@ -173,7 +173,7 @@ export default function DoctorWorkspace({ doctor }) {
           body: JSON.stringify({ offer: payload }),
         });
       }
-      if (type === "hangup") {
+      if (type === "hangup" || type === "decline") {
         return apiRequest(`/visits/${visitId}/call/hangup`, { method: "POST" });
       }
       if (type === "ice-candidate") {
@@ -202,6 +202,14 @@ export default function DoctorWorkspace({ doctor }) {
 
   function syncVisitState(visit) {
     setActiveVisit(visit);
+    if (!visit?.callActive) {
+      setCallPhase("idle");
+    } else if (visit?.webrtcAnswer) {
+      setCallPhase("connected");
+    } else {
+      setCallPhase("ringing");
+    }
+
     const consentActive =
       visit?.consentStatus === "GRANTED" &&
       visit?.doctorConsent === "GRANTED" &&
@@ -288,45 +296,53 @@ export default function DoctorWorkspace({ doctor }) {
           const currentId = activeVisitIdRef.current;
           if (!currentId) return;
           const current = list.find((v) => v._id === currentId);
-          if (current) {
-            if (!current.callActive && inVoiceCallRef.current) {
-              teardownLocalMediaAndPeer();
-              stopRecordingStream();
-              setStatusMessage(
-                "Call cut. Consented dialogue summary is ready in Doctor: / Patient: format."
-              );
-            }
-            setActiveVisit((prev) => {
-              if (!prev) return current;
-              const prevSubCount = prev.subtitles?.length || 0;
-              const nextSubCount = current.subtitles?.length || 0;
-              const prevDlgCount = prev.dialogues?.length || 0;
-              const nextDlgCount = current.dialogues?.length || 0;
-              const prevCandCount = prev.patientIceCandidates?.length || 0;
-              const nextCandCount = current.patientIceCandidates?.length || 0;
-              if (
-                prev.status !== current.status ||
-                prev.callActive !== current.callActive ||
-                prev.consentStatus !== current.consentStatus ||
-                prev.doctorConsent !== current.doctorConsent ||
-                prev.patientConsent !== current.patientConsent ||
-                prev.dialogueSummary !== current.dialogueSummary ||
-                prevSubCount !== nextSubCount ||
-                prevDlgCount !== nextDlgCount ||
-                prevCandCount !== nextCandCount ||
-                Boolean(prev.webrtcAnswer) !== Boolean(current.webrtcAnswer)
-              ) {
-                if (current.dialogueSummary) {
-                  setSoapForm((form) => ({
-                    ...form,
-                    dialogueSummary: current.dialogueSummary,
-                  }));
-                }
-                return current;
-              }
-              return prev;
-            });
+          if (!current) return;
+
+          if (!current.callActive && callPhaseRef.current !== "idle") {
+            teardownLocalMediaAndPeer();
+            stopRecordingStream();
+            setStatusMessage(
+              "Call ended. Consented dialogue summary is ready in Doctor: / Patient: format."
+            );
+          } else if (
+            current.callActive &&
+            current.webrtcAnswer &&
+            callPhaseRef.current === "ringing"
+          ) {
+            setCallPhase("connected");
+            setStatusMessage("Patient answered. Two-way voice call connected.");
           }
+
+          setActiveVisit((prev) => {
+            if (!prev) return current;
+            const prevSubCount = prev.subtitles?.length || 0;
+            const nextSubCount = current.subtitles?.length || 0;
+            const prevDlgCount = prev.dialogues?.length || 0;
+            const nextDlgCount = current.dialogues?.length || 0;
+            const prevCandCount = prev.patientIceCandidates?.length || 0;
+            const nextCandCount = current.patientIceCandidates?.length || 0;
+            if (
+              prev.status !== current.status ||
+              prev.callActive !== current.callActive ||
+              prev.consentStatus !== current.consentStatus ||
+              prev.doctorConsent !== current.doctorConsent ||
+              prev.patientConsent !== current.patientConsent ||
+              prev.dialogueSummary !== current.dialogueSummary ||
+              prevSubCount !== nextSubCount ||
+              prevDlgCount !== nextDlgCount ||
+              prevCandCount !== nextCandCount ||
+              Boolean(prev.webrtcAnswer) !== Boolean(current.webrtcAnswer)
+            ) {
+              if (current.dialogueSummary) {
+                setSoapForm((form) => ({
+                  ...form,
+                  dialogueSummary: current.dialogueSummary,
+                }));
+              }
+              return current;
+            }
+            return prev;
+          });
         })
         .catch(() => {});
     }, 2000);
@@ -345,6 +361,8 @@ export default function DoctorWorkspace({ doctor }) {
           const cand = queuedCandidatesRef.current.shift();
           await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
         }
+        setCallPhase("connected");
+        setStatusMessage("Patient answered. Two-way voice audio is live.");
       })
       .catch(() => {});
   }, [activeVisit?.webrtcAnswer]);
@@ -376,7 +394,12 @@ export default function DoctorWorkspace({ doctor }) {
     try {
       const res = await apiRequest("/visits", {
         method: "POST",
-        body: JSON.stringify({ patientId: selectedPatientId, visitType }),
+        body: JSON.stringify({
+          patientId: selectedPatientId,
+          visitType,
+          doctorConsent: "PENDING",
+          patientConsent: "PENDING",
+        }),
       });
       setStatusMessage("New consultation visit created.");
       await refreshWorkspace(res.visit._id);
@@ -390,24 +413,28 @@ export default function DoctorWorkspace({ doctor }) {
     if (!activeVisit || busyAction) return;
     setErrorMessage("");
     setBusyAction("consent");
-    const shouldGrant = activeVisit.doctorConsent !== "GRANTED";
-    const endpoint = shouldGrant ? "consent/grant" : "consent/revoke";
+    const nextDoctorConsent =
+      activeVisit.doctorConsent === "GRANTED" ? "REVOKED" : "GRANTED";
 
     try {
-      const res = await apiRequest(`/visits/${activeVisit._id}/${endpoint}`, {
-        method: "POST",
+      const res = await apiRequest(`/visits/${activeVisit._id}/consent`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          doctorConsent: nextDoctorConsent,
+          actorRole: "doctor",
+        }),
       });
       syncVisitState(res.visit);
       await refreshWorkspace(res.visit._id);
-      if (shouldGrant) {
+      if (nextDoctorConsent === "GRANTED") {
         setStatusMessage(
           res.visit.consentStatus === "GRANTED"
             ? "Dual consent active on both Doctor and Patient sides. Transcription & SOAP capture enabled."
-            : "Doctor consent enabled/re-consented. Awaiting Patient consent for active dual-consent capture."
+            : "Doctor consent granted. Awaiting Patient consent for active dual-consent capture."
         );
       } else {
         setStatusMessage(
-          "Consent revoked. Voice call stays connected while unapproved SOAP & transcript data are purged (zero storage)."
+          "Consent revoked. Unapproved SOAP & transcript data purged (zero storage)."
         );
       }
     } catch (err) {
@@ -424,8 +451,9 @@ export default function DoctorWorkspace({ doctor }) {
     try {
       stopRecordingStream();
       teardownLocalMediaAndPeer();
-      await apiRequest(`/visits/${activeVisit._id}/consent/withdraw`, {
+      await apiRequest(`/visits/${activeVisit._id}/withdraw`, {
         method: "POST",
+        body: JSON.stringify({ actorRole: "doctor" }),
       });
       setActiveVisit(null);
       setStatusMessage("Consent withdrawn; visit data and audit logs purged.");
@@ -437,10 +465,11 @@ export default function DoctorWorkspace({ doctor }) {
     }
   }
 
-  async function connectImmediateVoiceCall() {
+  async function startRingingCall() {
     if (!activeVisit) return null;
     const visitId = activeVisit._id;
     teardownLocalMediaAndPeer();
+    setCallPhase("ringing");
 
     const localStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -488,7 +517,6 @@ export default function DoctorWorkspace({ doctor }) {
     await pc.setLocalDescription(offer);
 
     const res = await sendDoctorSignal(visitId, "offer", pc.localDescription || offer);
-    setInVoiceCall(true);
     return res?.visit || null;
   }
 
@@ -506,16 +534,16 @@ export default function DoctorWorkspace({ doctor }) {
     setErrorMessage("");
     setBusyAction("call");
 
-    const currentlyConnected = Boolean(activeVisit?.callActive || inVoiceCall);
+    const currentlyCalling = Boolean(activeVisit?.callActive || callPhase !== "idle");
 
     try {
-      if (!currentlyConnected) {
-        const updatedVisit = await connectImmediateVoiceCall();
+      if (!currentlyCalling) {
+        const updatedVisit = await startRingingCall();
         if (updatedVisit) {
           syncVisitState(updatedVisit);
           await refreshWorkspace(updatedVisit._id);
         }
-        setStatusMessage("Call connected immediately. Two-way voice audio is live.");
+        setStatusMessage("Ringing patient in Patient Portal...");
       } else {
         const updatedVisit = await cutCallForBothPortals();
         if (updatedVisit) {
@@ -525,7 +553,7 @@ export default function DoctorWorkspace({ doctor }) {
         setStatusMessage("Call cut for both Doctor and Patient portals.");
       }
     } catch (err) {
-      if (!currentlyConnected) {
+      if (!currentlyCalling) {
         teardownLocalMediaAndPeer();
       }
       setErrorMessage(err.message || "Call toggle failed");
@@ -545,7 +573,7 @@ export default function DoctorWorkspace({ doctor }) {
     formData.append("mode", subtitleMode);
     formData.append("timestampMs", String(Date.now()));
 
-    const res = await apiRequest(`/visits/${activeVisit._id}/subtitle-chunk`, {
+    const res = await apiRequest(`/visits/${activeVisit._id}/audio-chunk`, {
       method: "POST",
       body: formData,
     });
@@ -625,7 +653,7 @@ export default function DoctorWorkspace({ doctor }) {
     formData.append("languageCode", "unknown");
     formData.append("targetLanguage", targetLanguage);
 
-    const res = await apiRequest(`/visits/${activeVisit._id}/process-audio`, {
+    const res = await apiRequest(`/visits/${activeVisit._id}/audio-chunk`, {
       method: "POST",
       body: formData,
     });
@@ -654,11 +682,12 @@ export default function DoctorWorkspace({ doctor }) {
     if (!activeVisit) return;
     setErrorMessage("");
     try {
-      const res = await apiRequest(`/visits/${activeVisit._id}/review`, {
-        method: "POST",
+      const approve = decision === "APPROVED";
+      const res = await apiRequest(`/visits/${activeVisit._id}/soap`, {
+        method: "PATCH",
         body: JSON.stringify({
-          decision,
-          soapFinal: {
+          approve,
+          soapDraft: {
             subjective: soapForm.subjective,
             objective: soapForm.objective,
             assessment: soapForm.assessment,
@@ -671,7 +700,7 @@ export default function DoctorWorkspace({ doctor }) {
       syncVisitState(res.visit);
       await refreshWorkspace(res.visit._id);
       setStatusMessage(
-        decision === "APPROVED"
+        approve
           ? "SOAP note approved and published to patient summary."
           : "SOAP draft marked as rejected."
       );
@@ -697,7 +726,10 @@ export default function DoctorWorkspace({ doctor }) {
     activeVisit?.consentStatus === "GRANTED" &&
     doctorConsentState === "GRANTED" &&
     patientConsentState === "GRANTED";
-  const callIsActive = Boolean(activeVisit?.callActive || inVoiceCall);
+  const isRinging = Boolean(
+    activeVisit?.callActive && !activeVisit?.webrtcAnswer && callPhase !== "connected"
+  );
+  const callIsActive = Boolean(activeVisit?.callActive || callPhase === "connected");
   const verifyFlags = activeVisit?.soapDraft?.verifyFlags || [];
 
   function getTurnRoleLabel(sub) {
@@ -816,10 +848,25 @@ export default function DoctorWorkspace({ doctor }) {
                 </div>
                 <div className="status-group">
                   <span className="badge">
-                    Call: {callIsActive ? "CONNECTED" : "DISCONNECTED"}
+                    {callIsActive ? <PhoneCall size={13} /> : <PhoneOff size={13} />}
+                    Call: {isRinging ? "RINGING" : callIsActive ? "CONNECTED" : "DISCONNECTED"}
                   </span>
-                  <span className="badge">Doctor Consent: {doctorConsentState}</span>
-                  <span className="badge">Patient Consent: {patientConsentState}</span>
+                  <span className="badge">
+                    {doctorConsentState === "GRANTED" ? (
+                      <ShieldCheck size={13} />
+                    ) : (
+                      <ShieldOff size={13} />
+                    )}
+                    Doctor Consent: {doctorConsentState}
+                  </span>
+                  <span className="badge">
+                    {patientConsentState === "GRANTED" ? (
+                      <ShieldCheck size={13} />
+                    ) : (
+                      <ShieldOff size={13} />
+                    )}
+                    Patient Consent: {patientConsentState}
+                  </span>
                   <span
                     className={`badge ${dualConsentActive ? "badge-granted" : "badge-pending"}`}
                   >
@@ -850,8 +897,10 @@ export default function DoctorWorkspace({ doctor }) {
                   {callIsActive ? <PhoneOff size={15} /> : <PhoneCall size={15} />}
                   {busyAction === "call"
                     ? callIsActive
-                      ? "Cutting Call..."
-                      : "Connecting..."
+                      ? "Ending Call..."
+                      : "Ringing..."
+                    : isRinging
+                    ? "Cancel Ring"
                     : callIsActive
                     ? "Cut Call"
                     : "Call"}
