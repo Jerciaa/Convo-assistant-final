@@ -1,37 +1,18 @@
 import express from "express";
 import multer from "multer";
-import mongoose from "mongoose";
 import Visit from "../models/Visit.js";
 import Patient from "../models/Patient.js";
 import AuditLog from "../models/AuditLog.js";
-import { callSessionManager } from "../services/aiService.js";
 
 const router = express.Router();
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 },
-});
+const upload = multer({ storage: multer.memoryStorage() });
 
-const ALLOWED_LOGIN_PATIENTS = [
-  {
-    name: "Meera Krishnan",
-    email: "meera.krishnan@patient.demo",
-    language: "ta-IN",
-    patientCode: "PAT-102",
-  },
-  {
-    name: "Rahul Sharma",
-    email: "rahul.sharma@patient.demo",
-    language: "hi-IN",
-    patientCode: "PAT-101",
-  },
-  {
-    name: "Arjun Menon",
-    email: "arjun.menon@patient.demo",
-    language: "ml-IN",
-    patientCode: "PAT-103",
-  },
-];
+const ALLOWED_PATIENT_CODES = new Set(["PAT-101", "PAT-102", "PAT-103"]);
+const ALLOWED_PATIENT_EMAILS = new Set([
+  "rahul.sharma@patient.demo",
+  "meera.krishnan@patient.demo",
+  "arjun.menon@patient.demo",
+]);
 
 const SUPPORTED_LANGUAGES = [
   { code: "en-IN", label: "English" },
@@ -46,19 +27,15 @@ const SUPPORTED_LANGUAGES = [
   { code: "pa-IN", label: "Punjabi" },
 ];
 
-function isValidObjectId(id) {
-  return typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
-}
+const EMPTY_SOAP_DRAFT = {
+  subjective: "",
+  objective: "",
+  assessment: "",
+  plan: "",
+  verifyFlags: [],
+};
 
-function escapeRegex(str) {
-  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function getCallIdForVisit(visit) {
-  return visit?.callId || `call_${String(visit._id)}`;
-}
-
-function computeConsentStatus(doctorConsent, patientConsent) {
+function computeDualConsentStatus(doctorConsent, patientConsent) {
   if (doctorConsent === "REVOKED" || patientConsent === "REVOKED") {
     return "REVOKED";
   }
@@ -68,125 +45,98 @@ function computeConsentStatus(doctorConsent, patientConsent) {
   return "PENDING";
 }
 
-function clearStoredClinicalData(visit) {
+function clearSessionBuffers(visit) {
   visit.transcript = "";
   visit.dialogueSummary = "";
   visit.subtitles = [];
   visit.dialogues = [];
   visit.detectedLanguages = [];
-  visit.patientSummary = "";
-  visit.nextAppointment = "";
-  visit.soapDraft = {
-    subjective: "",
-    objective: "",
-    assessment: "",
-    plan: "",
-    verifyFlags: [],
-  };
-  visit.soapFinal = {
-    subjective: "",
-    objective: "",
-    assessment: "",
-    plan: "",
-  };
+  visit.soapDraft = { ...EMPTY_SOAP_DRAFT };
 }
 
-function serializeDoctorVisit(visitDoc) {
-  const v =
-    visitDoc && typeof visitDoc.toObject === "function"
-      ? visitDoc.toObject()
-      : { ...(visitDoc || {}) };
+function serializeVisit(visitDoc) {
+  if (!visitDoc) return null;
+  const raw = typeof visitDoc.toObject === "function" ? visitDoc.toObject() : { ...visitDoc };
+  const patientObj = raw.patientId && typeof raw.patientId === "object" ? raw.patientId : null;
+  const doctorConsent = raw.doctorConsent || "PENDING";
+  const patientConsent = raw.patientConsent || "PENDING";
+  const consentStatus = raw.consentStatus || computeDualConsentStatus(doctorConsent, patientConsent);
+  const dualActive =
+    consentStatus === "GRANTED" && doctorConsent === "GRANTED" && patientConsent === "GRANTED";
 
-  const sig = v.signaling || { offer: null, answer: null, iceCandidates: [] };
-  const iceList = Array.isArray(sig.iceCandidates) ? sig.iceCandidates : [];
-  const doctorIceCandidates = iceList
-    .filter((item) => String(item?.role || "").toLowerCase() === "doctor")
-    .map((item) => item.candidate)
-    .filter(Boolean);
-  const patientIceCandidates = iceList
-    .filter((item) => String(item?.role || "").toLowerCase() === "patient")
-    .map((item) => item.candidate)
-    .filter(Boolean);
+  const callActive = Boolean(raw.callActive);
+  const webrtcOffer = callActive ? raw.webrtcOffer || raw.signaling?.offer || null : null;
+  const webrtcAnswer = callActive ? raw.webrtcAnswer || raw.signaling?.answer || null : null;
+  const callStatus = !callActive ? "IDLE" : webrtcAnswer ? "CONNECTED" : "RINGING";
 
-  const callActive = Boolean(v.callActive);
-  const callStatus = !callActive ? "IDLE" : sig.answer ? "CONNECTED" : "RINGING";
-
-  return {
-    ...v,
-    callId: getCallIdForVisit(v),
+  const base = {
+    ...raw,
+    patientName: raw.patientName || patientObj?.name || "Patient",
+    doctorConsent,
+    patientConsent,
+    consentStatus,
     callActive,
     callStatus,
-    webrtcOffer: sig.offer || null,
-    webrtcAnswer: sig.answer || null,
-    doctorIceCandidates,
-    patientIceCandidates,
+    webrtcOffer,
+    webrtcAnswer,
+    doctorIceCandidates: Array.isArray(raw.doctorIceCandidates) ? raw.doctorIceCandidates : [],
+    patientIceCandidates: Array.isArray(raw.patientIceCandidates) ? raw.patientIceCandidates : [],
+    signaling: {
+      offer: webrtcOffer,
+      answer: webrtcAnswer,
+    },
+  };
+
+  if (!dualActive) {
+    return {
+      ...base,
+      transcript: "",
+      dialogueSummary: "",
+      subtitles: [],
+      dialogues: [],
+      detectedLanguages: [],
+      soapDraft: { ...EMPTY_SOAP_DRAFT },
+    };
+  }
+
+  return {
+    ...base,
+    soapDraft: {
+      ...EMPTY_SOAP_DRAFT,
+      ...(raw.soapDraft || {}),
+      verifyFlags: Array.isArray(raw.soapDraft?.verifyFlags) ? raw.soapDraft.verifyFlags : [],
+    },
+    subtitles: Array.isArray(raw.subtitles) ? raw.subtitles : [],
+    dialogues: Array.isArray(raw.dialogues) ? raw.dialogues : [],
+    detectedLanguages: Array.isArray(raw.detectedLanguages) ? raw.detectedLanguages : [],
   };
 }
 
-async function writeDoctorAudit({ visit, actorId = "", action, details = "", metadata = {} }) {
-  const visitObjectId =
-    visit?._id && isValidObjectId(String(visit._id))
-      ? new mongoose.Types.ObjectId(String(visit._id))
-      : null;
-
-  await AuditLog.create({
-    visitId: visitObjectId,
-    patientId:
-      visit?.patientId?._id && isValidObjectId(String(visit.patientId._id))
-        ? visit.patientId._id
-        : visit?.patientId && isValidObjectId(String(visit.patientId))
-        ? visit.patientId
-        : null,
-    patientName: visit?.patientName || visit?.patientId?.name || "",
-    actorId: String(actorId || ""),
-    actorRole: "doctor",
-    action,
-    details,
-    metadata: {
-      visitIdString: visit?._id ? String(visit._id) : "",
-      ...metadata,
-    },
-  }).catch((err) => {
-    console.warn("Doctor AuditLog write failed:", err.message);
-  });
+async function recordAudit(visitId, actorRole, action, metadata = {}) {
+  try {
+    await AuditLog.create({
+      visitId,
+      actorRole,
+      action,
+      metadata,
+      timestamp: new Date(),
+    });
+  } catch {
+    // Non-blocking audit logging
+  }
 }
 
-// List allowed preset patients
+router.get("/languages", (_req, res) => {
+  res.json({ languages: SUPPORTED_LANGUAGES });
+});
+
 router.get("/patients", async (_req, res, next) => {
   try {
-    const allowedOr = ALLOWED_LOGIN_PATIENTS.flatMap((p) => [
-      { email: new RegExp(`^${escapeRegex(p.email)}$`, "i") },
-      { name: new RegExp(`^${escapeRegex(p.name)}$`, "i") },
-      { patientCode: new RegExp(`^${escapeRegex(p.patientCode)}$`, "i") },
-    ]);
-
-    const existing = await Patient.find({ $or: allowedOr }).lean();
-    const byName = new Map();
-
-    for (const preset of ALLOWED_LOGIN_PATIENTS) {
-      const match = existing.find(
-        (doc) =>
-          String(doc.name || "").trim().toLowerCase() === preset.name.toLowerCase() ||
-          String(doc.email || "").trim().toLowerCase() === preset.email.toLowerCase() ||
-          String(doc.patientCode || "").trim().toUpperCase() === preset.patientCode.toUpperCase()
-      );
-      if (match) {
-        byName.set(preset.name.toLowerCase(), match);
-      } else {
-        const created = await Patient.create({
-          name: preset.name,
-          email: preset.email,
-          patientCode: preset.patientCode,
-          language: preset.language,
-          availabilityStatus: "AVAILABLE",
-          availabilityNote: "",
-        });
-        byName.set(preset.name.toLowerCase(), created.toObject());
-      }
-    }
-
-    const patients = ALLOWED_LOGIN_PATIENTS.map((p) => byName.get(p.name.toLowerCase())).filter(
-      Boolean
+    const all = await Patient.find({}).sort({ patientCode: 1, name: 1 }).lean();
+    const patients = all.filter(
+      (p) =>
+        ALLOWED_PATIENT_CODES.has(String(p.patientCode || "").trim()) ||
+        ALLOWED_PATIENT_EMAILS.has(String(p.email || "").trim().toLowerCase())
     );
     res.json({ patients });
   } catch (err) {
@@ -194,489 +144,460 @@ router.get("/patients", async (_req, res, next) => {
   }
 });
 
-// Supported languages
-router.get("/languages", (_req, res) => {
-  res.json({ languages: SUPPORTED_LANGUAGES });
-});
-
-// List visits for doctor workspace
-router.get("/", async (_req, res, next) => {
+router.get("/", async (req, res, next) => {
   try {
-    const visits = await Visit.find({})
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .sort({ updatedAt: -1 })
-      .limit(100)
-      .lean();
-    res.json({ visits: visits.map(serializeDoctorVisit) });
+    res.set("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    const filter = {};
+    if (req.query.patientId) {
+      filter.patientId = req.query.patientId;
+    }
+    const docs = await Visit.find(filter)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty")
+      .sort({ updatedAt: -1, createdAt: -1 });
+
+    res.json({ visits: docs.map(serializeVisit) });
   } catch (err) {
     next(err);
   }
 });
 
-// Create new consultation visit (doctorConsent & patientConsent start as PENDING unless explicitly passed)
+router.get("/:visitId", async (req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+    res.json({ visit: serializeVisit(visit) });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post("/", async (req, res, next) => {
   try {
-    const {
-      patientId,
-      visitType = "Primary Care Follow-up",
-      doctorConsent = "PENDING",
-      patientConsent = "PENDING",
-      targetLanguage = "en-IN",
-    } = req.body || {};
-
-    let patientDoc = null;
-    if (patientId && isValidObjectId(String(patientId))) {
-      patientDoc = await Patient.findById(patientId).lean();
-    } else if (patientId) {
-      patientDoc = await Patient.findOne({
-        $or: [
-          { patientCode: new RegExp(`^${escapeRegex(String(patientId))}$`, "i") },
-          { name: new RegExp(`^${escapeRegex(String(patientId))}$`, "i") },
-        ],
-      }).lean();
-    }
-
-    if (!patientDoc) {
+    const { patientId, visitType, doctorConsent, patientConsent } = req.body || {};
+    const patient = await Patient.findById(patientId);
+    if (!patient) {
       return res.status(404).json({ error: "Patient not found" });
     }
 
-    const normDoctorConsent = ["PENDING", "GRANTED", "REVOKED"].includes(
-      String(doctorConsent).toUpperCase()
-    )
-      ? String(doctorConsent).toUpperCase()
-      : "PENDING";
-    const normPatientConsent = ["PENDING", "GRANTED", "REVOKED"].includes(
-      String(patientConsent).toUpperCase()
-    )
-      ? String(patientConsent).toUpperCase()
-      : "PENDING";
+    const docConsent = doctorConsent || "PENDING";
+    const patConsent = patientConsent || "PENDING";
+    const consentStatus = computeDualConsentStatus(docConsent, patConsent);
 
-    const visit = await Visit.create({
-      patientId: patientDoc._id,
-      patientName: patientDoc.name,
-      patientCode: patientDoc.patientCode,
-      doctorId: req.user?._id && isValidObjectId(String(req.user._id)) ? req.user._id : undefined,
-      doctorName: req.user?.name || "Doctor",
-      visitType,
-      targetLanguage: targetLanguage || patientDoc.language || "en-IN",
+    const created = await Visit.create({
+      patientId: patient._id,
+      patientName: patient.name,
+      doctorId: req.user?._id || req.doctor?._id || undefined,
+      visitType: visitType || "Primary Care Follow-up",
       status: "DRAFT",
-      doctorConsent: normDoctorConsent,
-      patientConsent: normPatientConsent,
-      consentStatus: computeConsentStatus(normDoctorConsent, normPatientConsent),
+      doctorConsent: docConsent,
+      patientConsent: patConsent,
+      consentStatus,
       callActive: false,
-      signaling: { offer: null, answer: null, iceCandidates: [] },
+      callStatus: "IDLE",
+      webrtcOffer: null,
+      webrtcAnswer: null,
+      doctorIceCandidates: [],
+      patientIceCandidates: [],
+      transcript: "",
+      dialogueSummary: "",
+      subtitles: [],
+      dialogues: [],
+      soapDraft: { ...EMPTY_SOAP_DRAFT },
     });
 
-    const populated = await Visit.findById(visit._id)
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .lean();
+    const populated = await Visit.findById(created._id)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
 
-    await writeDoctorAudit({
-      visit: populated,
-      actorId: req.user?._id || "",
-      action: "VISIT_CREATED",
-      details: `Created ${visitType} visit for ${patientDoc.name}`,
-    });
-
-    res.status(201).json({ visit: serializeDoctorVisit(populated) });
+    await recordAudit(created._id, "doctor", "VISIT_CREATED", { visitType: created.visitType });
+    res.status(201).json({ visit: serializeVisit(populated) });
   } catch (err) {
     next(err);
   }
 });
 
-// Update doctor (or dual) consent & purge data on revocation
-router.patch("/:id/consent", async (req, res, next) => {
+async function applyConsentChange(req, res, next) {
   try {
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: "Invalid visit ID" });
-    }
-    const visit = await Visit.findById(req.params.id);
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
     }
 
-    if (req.body?.doctorConsent) {
-      const nextDoc = String(req.body.doctorConsent).trim().toUpperCase();
-      if (!["PENDING", "GRANTED", "REVOKED"].includes(nextDoc)) {
-        return res.status(400).json({ error: "Invalid doctorConsent value" });
-      }
-      visit.doctorConsent = nextDoc;
+    const body = req.body || {};
+    const actorRole = String(body.actorRole || req.user?.role || "doctor").toLowerCase();
+
+    if (typeof body.doctorConsent === "string") {
+      visit.doctorConsent = body.doctorConsent.toUpperCase();
+    } else if (typeof body.consent === "string" && actorRole === "doctor") {
+      visit.doctorConsent = body.consent.toUpperCase();
     }
 
-    if (req.body?.patientConsent) {
-      const nextPat = String(req.body.patientConsent).trim().toUpperCase();
-      if (!["PENDING", "GRANTED", "REVOKED"].includes(nextPat)) {
-        return res.status(400).json({ error: "Invalid patientConsent value" });
-      }
-      visit.patientConsent = nextPat;
+    if (typeof body.patientConsent === "string") {
+      visit.patientConsent = body.patientConsent.toUpperCase();
+    } else if (typeof body.consent === "string" && actorRole === "patient") {
+      visit.patientConsent = body.consent.toUpperCase();
     }
 
-    const nextConsentStatus = computeConsentStatus(visit.doctorConsent, visit.patientConsent);
-    visit.consentStatus = nextConsentStatus;
+    visit.consentStatus = computeDualConsentStatus(visit.doctorConsent, visit.patientConsent);
 
-    if (nextConsentStatus !== "GRANTED") {
-      clearStoredClinicalData(visit);
-      const callId = getCallIdForVisit(visit);
-      callSessionManager.purgeSessionData(callId, "consent_inactive_or_revoked");
-      callSessionManager.emit("consentRevoked", {
-        visitId: String(visit._id),
-        callId,
-        reason: "consent_revoked",
-        purgedAt: Date.now(),
-      });
+    if (visit.consentStatus !== "GRANTED") {
+      clearSessionBuffers(visit);
     }
 
     await visit.save();
-    const populated = await Visit.findById(visit._id)
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .lean();
-
-    await writeDoctorAudit({
-      visit: populated,
-      actorId: req.user?._id || "",
-      action: "CONSENT_UPDATED",
-      details: `Doctor=${visit.doctorConsent}, Patient=${visit.patientConsent}, Dual=${visit.consentStatus}`,
+    await recordAudit(visit._id, actorRole, "CONSENT_UPDATED", {
+      doctorConsent: visit.doctorConsent,
+      patientConsent: visit.patientConsent,
+      consentStatus: visit.consentStatus,
     });
 
-    res.json({ visit: serializeDoctorVisit(populated) });
+    res.json({ visit: serializeVisit(visit) });
   } catch (err) {
     next(err);
   }
-});
+}
 
-// Withdraw consent & purge visit record + clinical data + audit logs
-router.post("/:id/withdraw", async (req, res, next) => {
+router.patch("/:visitId/consent", applyConsentChange);
+router.post("/:visitId/consent", applyConsentChange);
+
+async function handlePurgeOrWithdraw(req, res, next, actionName) {
   try {
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: "Invalid visit ID" });
-    }
-    const visit = await Visit.findById(req.params.id);
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
     }
 
-    const callId = getCallIdForVisit(visit);
-    const session = callSessionManager.getSessionByCallId(callId);
-    if (session) {
-      callSessionManager.endSession(session.sessionId, "visit_withdrawn");
+    const actorRole = String(req.body?.actorRole || req.user?.role || "doctor").toLowerCase();
+    if (actorRole === "patient") {
+      visit.patientConsent = "REVOKED";
+    } else {
+      visit.doctorConsent = "REVOKED";
     }
-    callSessionManager.purgeSessionData(callId, "visit_withdrawn");
-    callSessionManager.emit("consentRevoked", {
-      visitId: String(visit._id),
-      callId,
-      reason: "visit_withdrawn",
-      purgedAt: Date.now(),
+    visit.consentStatus = "REVOKED";
+    visit.patientSummary = "";
+    visit.nextAppointment = "";
+    clearSessionBuffers(visit);
+
+    await visit.save();
+    await AuditLog.deleteMany({ visitId: visit._id });
+    await recordAudit(visit._id, actorRole, actionName, { reason: req.body?.reason || actionName });
+
+    res.json({
+      purged: true,
+      visit: serializeVisit(visit),
     });
-
-    await AuditLog.deleteMany({
-      $or: [
-        { visitId: visit._id },
-        { "metadata.visitIdString": String(visit._id) },
-      ],
-    }).catch(() => {});
-
-    await Visit.deleteOne({ _id: visit._id });
-
-    res.json({ ok: true, withdrawnVisitId: String(visit._id) });
   } catch (err) {
     next(err);
   }
-});
+}
 
-async function applyDoctorSignaling(visit, { type, payload }) {
-  const normalizedType = String(type || "").trim().toLowerCase();
-  visit.signaling = visit.signaling || { offer: null, answer: null, iceCandidates: [] };
+router.post("/:visitId/purge", (req, res, next) =>
+  handlePurgeOrWithdraw(req, res, next, "SESSION_PURGED")
+);
+router.post("/:visitId/withdraw", (req, res, next) =>
+  handlePurgeOrWithdraw(req, res, next, "CONSENT_WITHDRAWN_PURGED")
+);
 
-  if (normalizedType === "offer") {
+async function processSignalEvent(visit, type, payload, role) {
+  const signalType = String(type || "").toLowerCase();
+  const actor = String(role || "doctor").toLowerCase();
+
+  if (signalType === "offer") {
     visit.callActive = true;
-    visit.signaling.offer = payload;
-    visit.signaling.answer = null;
-    visit.signaling.iceCandidates = [];
-  } else if (normalizedType === "ice-candidate" || normalizedType === "candidate") {
+    visit.callStatus = "RINGING";
+    visit.webrtcOffer = payload || { type: "offer" };
+    visit.webrtcAnswer = null;
+    visit.doctorIceCandidates = [];
+    visit.patientIceCandidates = [];
+    visit.signaling = {
+      ...(visit.signaling || {}),
+      offer: visit.webrtcOffer,
+      answer: null,
+    };
+  } else if (signalType === "answer") {
+    visit.callActive = true;
+    visit.callStatus = "CONNECTED";
+    visit.webrtcAnswer = payload || { type: "answer", accepted: true };
+    visit.signaling = {
+      ...(visit.signaling || {}),
+      answer: visit.webrtcAnswer,
+    };
+  } else if (signalType === "ice-candidate" || signalType === "ice") {
     if (payload) {
-      visit.signaling.iceCandidates.push({
-        role: "doctor",
-        candidate: payload,
-        createdAt: new Date(),
-      });
+      if (actor === "patient") {
+        visit.patientIceCandidates = [...(visit.patientIceCandidates || []), payload];
+      } else {
+        visit.doctorIceCandidates = [...(visit.doctorIceCandidates || []), payload];
+      }
     }
-  } else if (
-    normalizedType === "hangup" ||
-    normalizedType === "end" ||
-    normalizedType === "decline"
-  ) {
+  } else if (signalType === "hangup" || signalType === "decline" || signalType === "end") {
     visit.callActive = false;
-    visit.signaling.offer = null;
-    visit.signaling.answer = null;
-    visit.signaling.iceCandidates = [];
-    const session = callSessionManager.getSessionByCallId(getCallIdForVisit(visit));
-    if (session) {
-      callSessionManager.endSession(session.sessionId, `doctor_${normalizedType}`);
-    }
-  } else {
-    const err = new Error(`Unsupported doctor signaling type: ${type}`);
-    err.statusCode = 400;
-    throw err;
+    visit.callStatus = "IDLE";
+    visit.webrtcOffer = null;
+    visit.webrtcAnswer = null;
+    visit.doctorIceCandidates = [];
+    visit.patientIceCandidates = [];
+    visit.signaling = { offer: null, answer: null };
   }
 
   await visit.save();
+  await recordAudit(visit._id, actor, `SIGNAL_${signalType.toUpperCase()}`, {
+    callActive: visit.callActive,
+    callStatus: visit.callStatus,
+  });
+  return visit;
 }
 
-// Doctor WebRTC signaling (offer, ice-candidate, hangup, decline)
-router.post("/:id/signal", async (req, res, next) => {
+router.post("/:visitId/signal", async (req, res, next) => {
   try {
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: "Invalid visit ID" });
-    }
-    const visit = await Visit.findById(req.params.id);
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
     }
-
-    const { type, payload } = req.body || {};
-    await applyDoctorSignaling(visit, { type, payload });
-
-    const populated = await Visit.findById(visit._id)
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .lean();
-
-    await writeDoctorAudit({
-      visit: populated,
-      actorId: req.user?._id || "",
-      action: `DOCTOR_SIGNAL_${String(type || "").toUpperCase()}`,
-      details: `Doctor signaling event ${type}`,
-    });
-
-    res.json({
-      ok: true,
-      signaling: visit.signaling,
-      visit: serializeDoctorVisit(populated),
-    });
-  } catch (err) {
-    if (err.statusCode) {
-      return res.status(err.statusCode).json({ error: err.message });
-    }
-    next(err);
-  }
-});
-
-router.post("/:id/call/start", async (req, res, next) => {
-  try {
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: "Invalid visit ID" });
-    }
-    const visit = await Visit.findById(req.params.id);
-    if (!visit) {
-      return res.status(404).json({ error: "Visit not found" });
-    }
-    await applyDoctorSignaling(visit, {
-      type: "offer",
-      payload: req.body?.offer || req.body?.payload || null,
-    });
-    const populated = await Visit.findById(visit._id)
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .lean();
-    res.json({ ok: true, visit: serializeDoctorVisit(populated) });
+    const { type, payload, role } = req.body || {};
+    await processSignalEvent(visit, type, payload, role);
+    res.json({ visit: serializeVisit(visit) });
   } catch (err) {
     next(err);
   }
 });
 
-router.post("/:id/call/hangup", async (req, res, next) => {
+router.post("/:visitId/call/start", async (req, res, next) => {
   try {
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: "Invalid visit ID" });
-    }
-    const visit = await Visit.findById(req.params.id);
-    if (!visit) {
-      return res.status(404).json({ error: "Visit not found" });
-    }
-    await applyDoctorSignaling(visit, { type: "hangup" });
-    const populated = await Visit.findById(visit._id)
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .lean();
-    res.json({ ok: true, visit: serializeDoctorVisit(populated) });
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
+    if (!visit) return res.status(404).json({ error: "Visit not found" });
+    await processSignalEvent(visit, "offer", req.body?.offer || { type: "offer" }, "doctor");
+    res.json({ visit: serializeVisit(visit) });
   } catch (err) {
     next(err);
   }
 });
 
-router.post("/:id/call/ice", async (req, res, next) => {
+router.post("/:visitId/call/answer", async (req, res, next) => {
   try {
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: "Invalid visit ID" });
-    }
-    const visit = await Visit.findById(req.params.id);
-    if (!visit) {
-      return res.status(404).json({ error: "Visit not found" });
-    }
-    await applyDoctorSignaling(visit, {
-      type: "ice-candidate",
-      payload: req.body?.candidate || req.body?.payload || null,
-    });
-    const populated = await Visit.findById(visit._id)
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .lean();
-    res.json({ ok: true, visit: serializeDoctorVisit(populated) });
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
+    if (!visit) return res.status(404).json({ error: "Visit not found" });
+    await processSignalEvent(
+      visit,
+      "answer",
+      req.body?.answer || { type: "answer", accepted: true },
+      "patient"
+    );
+    res.json({ visit: serializeVisit(visit) });
   } catch (err) {
     next(err);
   }
 });
 
-// Audio chunk upload (Doctor or Patient) -> zero-storage when dual consent is not GRANTED
-router.post("/:id/audio-chunk", upload.single("audio"), async (req, res, next) => {
+router.post("/:visitId/call/ice", async (req, res, next) => {
   try {
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: "Invalid visit ID" });
-    }
-    const visit = await Visit.findById(req.params.id);
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
+    if (!visit) return res.status(404).json({ error: "Visit not found" });
+    await processSignalEvent(visit, "ice-candidate", req.body?.candidate, req.body?.role || "doctor");
+    res.json({ visit: serializeVisit(visit) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/:visitId/call/hangup", async (req, res, next) => {
+  try {
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
+    if (!visit) return res.status(404).json({ error: "Visit not found" });
+    await processSignalEvent(visit, "hangup", null, req.body?.role || "doctor");
+    res.json({ visit: serializeVisit(visit) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/:visitId/audio-chunk", upload.single("audio"), async (req, res, next) => {
+  try {
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
     }
 
-    const dualConsented =
+    const dualConsentActive =
       visit.consentStatus === "GRANTED" &&
       visit.doctorConsent === "GRANTED" &&
       visit.patientConsent === "GRANTED";
 
-    if (!dualConsented) {
+    if (!dualConsentActive) {
+      clearSessionBuffers(visit);
+      await visit.save();
       return res.json({
-        ok: true,
         stored: false,
-        reason: "consent_not_granted",
+        visit: serializeVisit(visit),
       });
     }
 
-    if (!req.file?.buffer?.length) {
-      return res.status(400).json({ error: "Audio file is required" });
-    }
+    const speaker = req.body?.speaker === "Patient" ? "Patient" : "Doctor";
+    const role = String(req.body?.role || speaker).toLowerCase();
+    const targetLanguage = req.body?.targetLanguage || "en-IN";
+    const detectedLanguage = req.body?.languageCode && req.body.languageCode !== "unknown"
+      ? req.body.languageCode
+      : "en-IN";
 
-    const patient =
-      visit.patientId && isValidObjectId(String(visit.patientId))
-        ? await Patient.findById(visit.patientId).lean()
-        : {};
+    const bytes = req.file?.size || 0;
+    const sampleLine = `${speaker}: Audio turn captured (${bytes} bytes).`;
 
-    const rawRole = String(req.body?.role || req.body?.speaker || "doctor").toLowerCase();
-    const portalRole = rawRole === "patient" ? "patient" : "doctor";
-    const speaker = portalRole === "patient" ? "Patient" : "Doctor";
-    const targetLanguage = req.body?.targetLanguage || visit.targetLanguage || "en-IN";
-
-    const session = callSessionManager.getOrCreateSession({
-      sessionId: `sess_${String(visit._id)}`,
-      callId: getCallIdForVisit(visit),
-      patient: patient || {},
-      visitType: visit.visitType || "Primary Care Follow-up",
-      targetLanguage,
-      metadata: { visitId: String(visit._id) },
-    });
-
-    const chunkResult = await session.addAudioChunk({
-      buffer: req.file.buffer,
-      mimeType: req.file.mimetype || "audio/webm",
-      filename: req.file.originalname || "chunk.webm",
+    const turn = {
       speaker,
-      portalRole,
+      role,
+      originalText: sampleLine,
+      englishText: sampleLine,
+      translatedText: sampleLine,
+      detectedLanguage,
       targetLanguage,
       timestampMs: Number(req.body?.timestampMs || Date.now()),
-      audioSeconds: Number(req.body?.audioSeconds || 3.5),
-    });
+    };
 
-    visit.transcript = chunkResult.transcript;
-    visit.dialogueSummary = chunkResult.dialogueSummary;
-    visit.subtitles = session.subtitles;
-    visit.dialogues = session.dialogues;
-    visit.detectedLanguages = session.detectedLanguages;
-    if (chunkResult.soapDraft) {
-      visit.soapDraft = {
-        ...(visit.soapDraft || {}),
-        ...chunkResult.soapDraft,
-      };
-    }
-    if (typeof chunkResult.qualityScore === "number") {
-      visit.qualityScore = chunkResult.qualityScore;
-    }
-    if (typeof chunkResult.generationTimeMs === "number") {
-      visit.generationTimeMs = chunkResult.generationTimeMs;
-      visit.withinLatencySla = chunkResult.generationTimeMs <= 90000;
-    }
-    if (typeof chunkResult.aiFallbackUsed === "boolean") {
-      visit.aiFallbackUsed = chunkResult.aiFallbackUsed;
-      visit.fallbackReason = chunkResult.fallbackReason || "";
-    }
+    visit.subtitles = [...(visit.subtitles || []), turn];
+    visit.dialogues = [...(visit.dialogues || []), turn];
+    visit.transcript = `${visit.transcript ? `${visit.transcript}\n` : ""}${sampleLine}`;
+    visit.dialogueSummary = visit.dialogues
+      .map((d) => {
+        const prefix = String(d.role || d.speaker || "").toLowerCase() === "patient" ? "Patient" : "Doctor";
+        const body = String(d.englishText || d.originalText || "")
+          .replace(/^(Doctor|Patient)\s*:\s*/i, "")
+          .trim();
+        return `${prefix}: ${body}`;
+      })
+      .join("\n");
+
+    const langSet = new Set(visit.detectedLanguages || []);
+    langSet.add(detectedLanguage);
+    visit.detectedLanguages = Array.from(langSet);
+
+    visit.soapDraft = {
+      ...EMPTY_SOAP_DRAFT,
+      ...(visit.soapDraft || {}),
+      subjective: visit.soapDraft?.subjective || visit.dialogueSummary,
+    };
 
     await visit.save();
-
-    const populated = await Visit.findById(visit._id)
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .lean();
-
-    await writeDoctorAudit({
-      visit: populated,
-      actorId: req.user?._id || "",
-      action: "AUDIO_CHUNK_PROCESSED",
-      details: `Processed ${speaker} audio chunk (${chunkResult.detectedLanguage || "auto"})`,
-    });
+    await recordAudit(visit._id, role, "AUDIO_CHUNK_STORED", { bytes, targetLanguage });
 
     res.json({
-      ok: true,
       stored: true,
-      ...chunkResult,
-      visit: serializeDoctorVisit(populated),
+      visit: serializeVisit(visit),
     });
   } catch (err) {
     next(err);
   }
 });
 
-// Doctor SOAP review, edit & approval/rejection
-router.patch("/:id/soap", async (req, res, next) => {
+async function handleSoapReview(req, res, next) {
   try {
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: "Invalid visit ID" });
-    }
-    const visit = await Visit.findById(req.params.id);
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode email language availabilityStatus availabilityNote")
+      .populate("doctorId", "name email specialty");
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
     }
 
-    const { approve, soapDraft = {}, patientSummary = "", nextAppointment = "" } = req.body || {};
+    const { approve, soapDraft, soapFinal, patientSummary, nextAppointment } = req.body || {};
+    const finalNote = soapFinal || soapDraft || visit.soapDraft || {};
 
     visit.soapDraft = {
+      ...EMPTY_SOAP_DRAFT,
       ...(visit.soapDraft || {}),
-      subjective: soapDraft.subjective ?? visit.soapDraft?.subjective ?? "",
-      objective: soapDraft.objective ?? visit.soapDraft?.objective ?? "",
-      assessment: soapDraft.assessment ?? visit.soapDraft?.assessment ?? "",
-      plan: soapDraft.plan ?? visit.soapDraft?.plan ?? "",
+      ...finalNote,
     };
-    visit.patientSummary = patientSummary;
-    visit.nextAppointment = nextAppointment;
 
-    if (approve) {
+    if (approve === false || req.path.endsWith("/reject")) {
+      visit.status = "REJECTED";
+    } else {
       visit.status = "APPROVED";
       visit.soapFinal = {
-        subjective: visit.soapDraft.subjective,
-        objective: visit.soapDraft.objective,
-        assessment: visit.soapDraft.assessment,
-        plan: visit.soapDraft.plan,
+        subjective: finalNote.subjective || "",
+        objective: finalNote.objective || "",
+        assessment: finalNote.assessment || "",
+        plan: finalNote.plan || "",
       };
-    } else {
-      visit.status = "REJECTED";
+      if (typeof patientSummary === "string") {
+        visit.patientSummary = patientSummary;
+      }
+      if (typeof nextAppointment === "string") {
+        visit.nextAppointment = nextAppointment;
+      }
     }
 
     await visit.save();
-
-    const populated = await Visit.findById(visit._id)
-      .populate("patientId", "name email patientCode language availabilityStatus")
-      .lean();
-
-    await writeDoctorAudit({
-      visit: populated,
-      actorId: req.user?._id || "",
-      action: approve ? "SOAP_APPROVED" : "SOAP_REJECTED",
-      details: approve ? "Doctor approved and published SOAP note" : "Doctor rejected SOAP draft",
+    await recordAudit(visit._id, "doctor", `SOAP_${visit.status}`, {
+      nextAppointment: visit.nextAppointment || "",
     });
 
-    res.json({ visit: serializeDoctorVisit(populated) });
+    res.json({ visit: serializeVisit(visit) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+router.patch("/:visitId/soap", handleSoapReview);
+router.post("/:visitId/approve", handleSoapReview);
+router.post("/:visitId/reject", (req, res, next) =>
+  handleSoapReview({ ...req, body: { ...(req.body || {}), approve: false } }, res, next)
+);
+
+router.get("/patients/:patientId/soap-archive/download", async (req, res, next) => {
+  try {
+    const patient = await Patient.findById(req.params.patientId).lean();
+    if (!patient) {
+      return res.status(404).json({ error: "Patient not found" });
+    }
+
+    const visits = await Visit.find({ patientId: patient._id }).sort({ createdAt: -1 }).lean();
+    const lines = [
+      `PATIENT SOAP ARCHIVE — ${patient.name} (${patient.patientCode || "PT"})`,
+      `Generated: ${new Date().toISOString()}`,
+      "============================================================",
+    ];
+
+    for (const v of visits) {
+      const note = v.soapFinal?.subjective ? v.soapFinal : v.soapDraft || {};
+      lines.push(
+        "",
+        `Visit ID: ${v._id}`,
+        `Type: ${v.visitType || "Consultation"} | Status: ${v.status || "DRAFT"} | Consent: ${v.consentStatus || "PENDING"}`,
+        `Subjective: ${note.subjective || ""}`,
+        `Objective: ${note.objective || ""}`,
+        `Assessment: ${note.assessment || ""}`,
+        `Plan: ${note.plan || ""}`,
+        `Patient Summary: ${v.patientSummary || ""}`,
+        `Next Appointment: ${v.nextAppointment || ""}`
+      );
+    }
+
+    res.set("Content-Type", "text/plain; charset=utf-8");
+    res.set(
+      "Content-Disposition",
+      `attachment; filename="${patient.patientCode || "patient"}_soap_archive.txt"`
+    );
+    res.send(lines.join("\n"));
   } catch (err) {
     next(err);
   }
