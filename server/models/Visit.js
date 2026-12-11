@@ -94,6 +94,16 @@ const iceCandidateSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const soapSectionSchema = new mongoose.Schema(
+  {
+    subjective: { type: String, default: "" },
+    objective: { type: String, default: "" },
+    assessment: { type: String, default: "" },
+    plan: { type: String, default: "" },
+  },
+  { _id: false }
+);
+
 const visitSchema = new mongoose.Schema(
   {
     callId: {
@@ -111,9 +121,24 @@ const visitSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+    patientCode: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     patientName: {
       type: String,
       default: "Patient",
+      trim: true,
+    },
+    doctorId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    doctorName: {
+      type: String,
+      default: "Doctor",
       trim: true,
     },
     visitType: {
@@ -129,7 +154,7 @@ const visitSchema = new mongoose.Schema(
     doctorConsent: {
       type: String,
       enum: ["GRANTED", "REVOKED", "PENDING"],
-      default: "GRANTED",
+      default: "PENDING",
     },
     patientConsent: {
       type: String,
@@ -144,8 +169,8 @@ const visitSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["IN_PROGRESS", "PENDING_REVIEW", "APPROVED", "COMPLETED"],
-      default: "IN_PROGRESS",
+      enum: ["DRAFT", "IN_PROGRESS", "PENDING_REVIEW", "APPROVED", "REJECTED", "COMPLETED"],
+      default: "DRAFT",
       index: true,
     },
     transcript: {
@@ -175,6 +200,15 @@ const visitSchema = new mongoose.Schema(
       plan: { type: String, default: "" },
       verifyFlags: { type: [String], default: [] },
     },
+    soapFinal: {
+      type: soapSectionSchema,
+      default: () => ({
+        subjective: "",
+        objective: "",
+        assessment: "",
+        plan: "",
+      }),
+    },
     patientSummary: {
       type: String,
       default: "",
@@ -188,9 +222,21 @@ const visitSchema = new mongoose.Schema(
       default: false,
       index: true,
     },
+    fallbackReason: {
+      type: String,
+      default: "",
+    },
     qualityScore: {
       type: Number,
       default: 0,
+    },
+    generationTimeMs: {
+      type: Number,
+      default: 0,
+    },
+    withinLatencySla: {
+      type: Boolean,
+      default: true,
     },
     signaling: {
       offer: { type: mongoose.Schema.Types.Mixed, default: null },

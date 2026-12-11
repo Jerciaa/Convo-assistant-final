@@ -62,6 +62,7 @@ export default function PatientPortal({ patient: initialPatient }) {
   const mediaRecorderRef = useRef(null);
   const recordStreamRef = useRef(null);
   const callStreamRef = useRef(null);
+  const inboundStreamRef = useRef(null);
   const pcRef = useRef(null);
   const remoteAudioRef = useRef(null);
   const appliedOfferRef = useRef("");
@@ -106,6 +107,8 @@ export default function PatientPortal({ patient: initialPatient }) {
   const teardownCallMedia = useCallback(() => {
     if (pcRef.current) {
       try {
+        pcRef.current.ontrack = null;
+        pcRef.current.onicecandidate = null;
         pcRef.current.close();
       } catch {
         // Ignore peer connection close errors
@@ -116,12 +119,22 @@ export default function PatientPortal({ patient: initialPatient }) {
       callStreamRef.current.getTracks().forEach((t) => t.stop());
       callStreamRef.current = null;
     }
+    if (inboundStreamRef.current) {
+      inboundStreamRef.current.getTracks().forEach((t) => {
+        try {
+          inboundStreamRef.current.removeTrack(t);
+        } catch {
+          // Ignore track removal errors
+        }
+      });
+    }
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
     }
     appliedOfferRef.current = "";
     appliedCandidateCountRef.current = 0;
     queuedCandidatesRef.current = [];
+    inVoiceCallRef.current = false;
     setInVoiceCall(false);
   }, []);
 
@@ -157,7 +170,9 @@ export default function PatientPortal({ patient: initialPatient }) {
     visits.find((v) => String(v._id) === String(selectedVisitId)) || visits[0] || null;
 
   const flushQueuedIceCandidates = useCallback(async (pc) => {
-    if (!pc || !pc.remoteDescription || !pc.remoteDescription.type) return;
+    if (!pc || pc.signalingState === "closed" || !pc.remoteDescription || !pc.remoteDescription.type) {
+      return;
+    }
     while (queuedCandidatesRef.current.length > 0) {
       const cand = queuedCandidatesRef.current.shift();
       try {
@@ -170,7 +185,7 @@ export default function PatientPortal({ patient: initialPatient }) {
 
   const applyRemoteOfferIfNeeded = useCallback(
     async (pc, visitId, offer) => {
-      if (!pc || !visitId || !offer) return;
+      if (!pc || pc.signalingState === "closed" || !visitId || !offer) return;
       const serialized = JSON.stringify(offer);
       if (appliedOfferRef.current === serialized) return;
 
@@ -220,7 +235,7 @@ export default function PatientPortal({ patient: initialPatient }) {
       if (nextId) {
         setSelectedVisitId(nextId);
         const current = list.find((v) => String(v._id) === String(nextId));
-        if (current && !current.callActive && inVoiceCallRef.current) {
+        if (current && current.callActive === false && inVoiceCallRef.current && !pcRef.current) {
           teardownCallMedia();
           stopRecordingStream();
         }
@@ -245,10 +260,16 @@ export default function PatientPortal({ patient: initialPatient }) {
           setVisits(list);
           const curId = selectedVisitIdRef.current;
           const current = list.find((v) => String(v._id) === String(curId));
-          if (current && !current.callActive && inVoiceCallRef.current) {
+          if (
+            current &&
+            current.callActive === false &&
+            inVoiceCallRef.current &&
+            pcRef.current &&
+            pcRef.current.connectionState !== "connecting"
+          ) {
             teardownCallMedia();
             stopRecordingStream();
-            setStatusMessage("Call ended by doctor.");
+            setStatusMessage("Call ended.");
           }
         })
         .catch(() => {});
@@ -269,7 +290,7 @@ export default function PatientPortal({ patient: initialPatient }) {
   useEffect(() => {
     const pc = pcRef.current;
     const candidates = activeVisit?.doctorIceCandidates || [];
-    if (!pc || candidates.length <= appliedCandidateCountRef.current) {
+    if (!pc || pc.signalingState === "closed" || candidates.length <= appliedCandidateCountRef.current) {
       return;
     }
     const fresh = candidates.slice(appliedCandidateCountRef.current);
@@ -341,7 +362,7 @@ export default function PatientPortal({ patient: initialPatient }) {
     }
   }
 
-  async function connectPatientVoiceCall() {
+  async function answerPatientVoiceCall() {
     if (!activeVisit) return;
     const visitId = activeVisit._id;
     teardownCallMedia();
@@ -356,6 +377,14 @@ export default function PatientPortal({ patient: initialPatient }) {
     });
     callStreamRef.current = localStream;
 
+    const inboundStream = new MediaStream();
+    inboundStreamRef.current = inboundStream;
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = inboundStream;
+      remoteAudioRef.current.muted = false;
+      remoteAudioRef.current.volume = 1.0;
+    }
+
     const pc = new RTCPeerConnection(RTC_CONFIG);
     pcRef.current = pc;
     appliedOfferRef.current = "";
@@ -368,13 +397,22 @@ export default function PatientPortal({ patient: initialPatient }) {
     });
 
     pc.ontrack = (event) => {
-      const audioEl = remoteAudioRef.current;
-      if (!audioEl) return;
-      const incomingStream = event.streams?.[0] || new MediaStream([event.track]);
-      audioEl.srcObject = incomingStream;
-      audioEl.muted = false;
-      audioEl.volume = 1.0;
-      audioEl.play().catch(() => {});
+      if (event.track) {
+        inboundStream.addTrack(event.track);
+      }
+      if (event.streams && event.streams[0]) {
+        event.streams[0].getAudioTracks().forEach((t) => {
+          if (!inboundStream.getTracks().some((existing) => existing.id === t.id)) {
+            inboundStream.addTrack(t);
+          }
+        });
+      }
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.srcObject = inboundStream;
+        remoteAudioRef.current.muted = false;
+        remoteAudioRef.current.volume = 1.0;
+        remoteAudioRef.current.play().catch(() => {});
+      }
     };
 
     pc.onicecandidate = (event) => {
@@ -383,45 +421,58 @@ export default function PatientPortal({ patient: initialPatient }) {
       }
     };
 
-    if (remoteAudioRef.current) {
-      remoteAudioRef.current.muted = false;
-      remoteAudioRef.current.volume = 1.0;
-      remoteAudioRef.current.play().catch(() => {});
+    inVoiceCallRef.current = true;
+    setInVoiceCall(true);
+
+    let latestVisit = activeVisit;
+    if (!latestVisit.webrtcOffer) {
+      const freshRes = await apiRequest(`/patient-portal/visits/${visitId}`).catch(() => null);
+      if (freshRes?.visit) {
+        latestVisit = freshRes.visit;
+      }
     }
 
-    if (activeVisit.webrtcOffer) {
-      await applyRemoteOfferIfNeeded(pc, visitId, activeVisit.webrtcOffer);
-      const existingCandidates = activeVisit.doctorIceCandidates || [];
+    if (latestVisit?.webrtcOffer) {
+      await applyRemoteOfferIfNeeded(pc, visitId, latestVisit.webrtcOffer);
+      const existingCandidates = latestVisit.doctorIceCandidates || [];
       appliedCandidateCountRef.current = existingCandidates.length;
       for (const cand of existingCandidates) {
         await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
       }
     }
 
-    setInVoiceCall(true);
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.play().catch(() => {});
+    }
+
     await refreshPatientData(visitId);
+    setStatusMessage("Connected to two-way consultation call.");
   }
 
-  async function handleToggleCall() {
+  async function hangupPatientCall(reasonMessage = "Call ended.") {
+    if (!activeVisit) return;
+    const visitId = activeVisit._id;
+    stopRecordingStream();
+    teardownCallMedia();
+    await sendPatientSignal(visitId, "hangup", null);
+    await refreshPatientData(visitId);
+    setStatusMessage(reasonMessage);
+  }
+
+  async function handleCallButtonClick() {
     if (!activeVisit || busyAction) return;
     setErrorMessage("");
     setBusyAction("call");
-    const currentlyActive = Boolean(activeVisit.callActive || inVoiceCall);
 
     try {
-      if (!currentlyActive) {
-        await connectPatientVoiceCall();
-        setStatusMessage("Connected to two-way consultation call.");
+      if (inVoiceCallRef.current || inVoiceCall) {
+        await hangupPatientCall("Call ended.");
       } else {
-        stopRecordingStream();
-        teardownCallMedia();
-        await sendPatientSignal(activeVisit._id, "hangup", null);
-        await refreshPatientData(activeVisit._id);
-        setStatusMessage("Call ended.");
+        await answerPatientVoiceCall();
       }
     } catch (err) {
-      if (!currentlyActive) teardownCallMedia();
-      setErrorMessage(err.message || "Call toggle failed");
+      teardownCallMedia();
+      setErrorMessage(err.message || "Call action failed");
     } finally {
       setBusyAction("");
     }
@@ -432,11 +483,7 @@ export default function PatientPortal({ patient: initialPatient }) {
     setErrorMessage("");
     setBusyAction("call");
     try {
-      stopRecordingStream();
-      teardownCallMedia();
-      await sendPatientSignal(activeVisit._id, "hangup", null);
-      await refreshPatientData(activeVisit._id);
-      setStatusMessage("Incoming call declined.");
+      await hangupPatientCall("Incoming call declined.");
     } catch (err) {
       setErrorMessage(err.message || "Failed to decline call");
     } finally {
@@ -571,7 +618,7 @@ export default function PatientPortal({ patient: initialPatient }) {
       activeVisit.patientConsent === "GRANTED"
   );
   const isIncomingRinging = Boolean(activeVisit?.callActive && !inVoiceCall);
-  const callIsActive = Boolean(activeVisit?.callActive || inVoiceCall);
+  const callIsActive = Boolean(inVoiceCall || activeVisit?.callActive);
   const isApproved = activeVisit?.status === "APPROVED";
   const finalNote =
     activeVisit?.soapFinal?.subjective ? activeVisit.soapFinal : activeVisit?.soapDraft || {};
@@ -685,7 +732,7 @@ export default function PatientPortal({ patient: initialPatient }) {
               <button
                 type="button"
                 className="btn btn-success"
-                onClick={handleToggleCall}
+                onClick={handleCallButtonClick}
                 disabled={busyAction === "call"}
               >
                 <PhoneCall size={15} />
@@ -722,7 +769,11 @@ export default function PatientPortal({ patient: initialPatient }) {
                 </div>
                 <div className="status-group">
                   <span className="badge">
-                    {isIncomingRinging ? "Call: RINGING" : inVoiceCall ? "Call: CONNECTED" : "Call: IDLE"}
+                    {isIncomingRinging
+                      ? "Call: RINGING"
+                      : inVoiceCall
+                      ? "Call: CONNECTED"
+                      : "Call: IDLE"}
                   </span>
                   <span className="badge">
                     {activeVisit.patientConsent === "GRANTED" ? (
@@ -750,11 +801,15 @@ export default function PatientPortal({ patient: initialPatient }) {
                 <button
                   type="button"
                   className={`btn ${callIsActive ? "btn-danger" : "btn-secondary"}`}
-                  onClick={handleToggleCall}
+                  onClick={handleCallButtonClick}
                   disabled={busyAction === "call"}
                 >
                   {inVoiceCall ? <PhoneOff size={15} /> : <PhoneCall size={15} />}
-                  {inVoiceCall ? "End Call" : isIncomingRinging ? "Accept Call" : "Join / Answer Call"}
+                  {inVoiceCall
+                    ? "End Call"
+                    : isIncomingRinging
+                    ? "Accept Call"
+                    : "Join / Answer Call"}
                 </button>
 
                 <button

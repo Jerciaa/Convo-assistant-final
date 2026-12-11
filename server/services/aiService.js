@@ -67,6 +67,18 @@ function chunkTextForTranslation(text, maxLen = MAX_TRANSLATE_CHUNK_CHARS) {
   return chunks;
 }
 
+function extractJsonObject(rawText = "") {
+  const trimmed = String(rawText || "").trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    return null;
+  }
+  return JSON.parse(candidate.slice(start, end + 1));
+}
+
 export class SubtitleStreamPlugin {
   formatTranscriptFromSubtitles(subtitles = []) {
     return (subtitles || [])
@@ -464,6 +476,7 @@ export class AiService {
         fallbackUsed: true,
       }),
       qualityScore,
+      generationTimeMs,
       withinLatencySla: generationTimeMs <= LATENCY_SLA_MS,
     };
   }
@@ -524,46 +537,52 @@ export class AiService {
         `Visit Dialogue:\n${groundedSource}`,
       ].join("\n");
 
-      const res = await fetch("https://api.sarvam.ai/v1/chat/completions", {
+      const chatUrl = String(
+        process.env.SARVAM_CHAT_URL || "https://api.sarvam.ai/v1/chat/completions"
+      ).trim();
+      const chatModel = String(process.env.SARVAM_CHAT_MODEL || "sarvam-m").trim();
+
+      const res = await fetch(chatUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "api-subscription-key": apiKey,
         },
         body: JSON.stringify({
-          model: "sarvam-m",
-          temperature: 0.1,
-          messages: [{ role: "user", content: prompt }],
+          model: chatModel,
+          temperature: 0.2,
+          messages: [
+            { role: "system", content: "Return strictly valid JSON with no extra prose." },
+            { role: "user", content: prompt },
+          ],
         }),
       });
 
       if (!res.ok) {
-        throw new Error(`Note model returned ${res.status}`);
+        const errText = await res.text().catch(() => "");
+        throw new Error(`LLM request failed (${res.status}): ${errText}`);
       }
 
       const data = await res.json();
-      const rawContent = data?.choices?.[0]?.message?.content || "";
-      const jsonMatch = rawContent.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) {
+      const rawContent =
+        data?.choices?.[0]?.message?.content ??
+        data?.output_text ??
+        data?.response ??
+        "";
+      const parsed = extractJsonObject(rawContent);
+      if (!parsed || typeof parsed !== "object") {
         throw new Error("Model response did not contain valid JSON");
       }
 
-      const parsed = JSON.parse(jsonMatch[0]);
-      const flagSuffix =
-        verifyFlags.length > 0 ? `\nUncertainty Flags: ${verifyFlags.join(" | ")}` : "";
-
       const soapDraft = {
-        subjective: String(parsed.subjective || groundedSource).trim(),
-        objective: String(
-          parsed.objective ||
-            `Chart meds: ${medsList}; allergies: ${allergiesList}. [VERIFY: Confirm objective findings]`
-        ).trim(),
-        assessment: `${String(parsed.assessment || `${visitType} grounded summary.`).trim()}${flagSuffix}`,
-        plan: String(parsed.plan || "Review with clinician and confirm follow-up.").trim(),
+        subjective: String(parsed.subjective || "").trim(),
+        objective: String(parsed.objective || "").trim(),
+        assessment: String(parsed.assessment || "").trim(),
+        plan: String(parsed.plan || "").trim(),
         verifyFlags,
       };
 
-      const elapsed = Date.now() - startedAt;
+      const generationTimeMs = Date.now() - startedAt;
       const qualityScore = this.scoreSoapQuality({
         soapDraft,
         transcript: groundedSource,
@@ -573,10 +592,8 @@ export class AiService {
 
       return {
         soapDraft,
-        patientSummary: String(
-          parsed.patientSummary || "Your visit summary is awaiting clinician approval."
-        ).trim(),
-        nextAppointment: String(parsed.nextAppointment || "").trim(),
+        patientSummary: String(parsed.patientSummary || "").trim(),
+        nextAppointment: String(parsed.nextAppointment || "To be confirmed with your doctor").trim(),
         fallbackUsed: false,
         fallbackReason: "",
         estimatedCostUsd: this.estimateCostUsd({
@@ -584,7 +601,8 @@ export class AiService {
           fallbackUsed: false,
         }),
         qualityScore,
-        withinLatencySla: elapsed <= LATENCY_SLA_MS,
+        generationTimeMs,
+        withinLatencySla: generationTimeMs <= LATENCY_SLA_MS,
       };
     } catch (err) {
       return this.buildGroundedFallbackSoap({
@@ -592,95 +610,45 @@ export class AiService {
         dialogueSummary,
         patient,
         visitType,
-        reason: err.message || "AI note generation failed; fallback used",
+        reason: err?.message || "LLM SOAP generation failed; grounded fallback used",
         generationTimeMs: Date.now() - startedAt,
       });
     }
   }
 }
 
-export class CallSession extends EventEmitter {
-  constructor(
-    {
-      sessionId,
-      callId,
-      patient = {},
-      visitType = "Primary Care Follow-up",
-      targetLanguage = "en-IN",
-      metadata = {},
-    },
-    aiService
-  ) {
-    super();
-    this.sessionId = sessionId;
-    this.callId = callId || sessionId;
-    this.patient = patient || {};
-    this.visitType = visitType;
-    this.targetLanguage = targetLanguage;
-    this.metadata = metadata || {};
+export class CallSession {
+  constructor(aiService, options = {}) {
     this.aiService = aiService;
-
-    this.status = "created";
-    this.createdAt = Date.now();
-    this.updatedAt = this.createdAt;
-    this.endedAt = null;
-    this.endReason = null;
-
+    this.sessionId = options.sessionId;
+    this.callId = options.callId || "";
+    this.patient = options.patient || {};
+    this.visitType = options.visitType || "Primary Care Follow-up";
+    this.targetLanguage = options.targetLanguage || "en-IN";
+    this.metadata = options.metadata || {};
+    this.status = "ACTIVE";
     this.subtitles = [];
     this.dialogues = [];
     this.detectedLanguages = [];
+    this.transcript = "";
+    this.dialogueSummary = "";
+    this.soapDraft = null;
     this.totalAudioSeconds = 0;
-    this.totalCostUsd = 0;
-    this.latestSoapNote = null;
-
-    this._queue = Promise.resolve();
   }
 
-  start() {
-    if (this.status === "ended") return this;
-    this.status = "active";
-    this.updatedAt = Date.now();
-    this.emit("started", this.getSnapshot());
-    return this;
-  }
-
-  purgeSensitiveData(reason = "consent_revoked") {
+  purge() {
     this.subtitles = [];
     this.dialogues = [];
     this.detectedLanguages = [];
-    this.latestSoapNote = null;
+    this.transcript = "";
+    this.dialogueSummary = "";
+    this.soapDraft = null;
     this.totalAudioSeconds = 0;
-    this.totalCostUsd = 0;
-    this.updatedAt = Date.now();
-    this.emit("dataPurged", {
-      sessionId: this.sessionId,
-      callId: this.callId,
-      reason,
-      purgedAt: this.updatedAt,
-    });
-    return this.getSnapshot();
   }
 
-  getTranscript() {
-    return this.aiService.subtitlePlugin.formatTranscriptFromSubtitles(this.subtitles);
-  }
-
-  getDialogueSummary() {
-    return this.aiService.formatDialogues(this.dialogues);
-  }
-
-  getEnglishNormalizedTranscript() {
-    const summary = this.getDialogueSummary();
-    return summary || this.getTranscript();
-  }
-
-  _enqueue(taskFn) {
-    const next = this._queue.then(taskFn, taskFn);
-    this._queue = next.then(
-      () => undefined,
-      () => undefined
-    );
-    return next;
+  end(reason = "ended") {
+    this.status = "ENDED";
+    this.endReason = reason;
   }
 
   async addAudioChunk({
@@ -691,313 +659,111 @@ export class CallSession extends EventEmitter {
     portalRole = "doctor",
     targetLanguage,
     timestampMs = Date.now(),
-    audioSeconds = 0,
+    audioSeconds = 3.5,
   }) {
-    if (this.status === "ended") {
-      throw new Error(`CallSession ${this.sessionId} has already ended`);
-    }
-    if (this.status === "created") {
-      this.start();
-    }
+    const startedAt = Date.now();
+    const resolvedTarget = targetLanguage || this.targetLanguage || "en-IN";
+    this.targetLanguage = resolvedTarget;
+    this.totalAudioSeconds += Math.max(0, Number(audioSeconds) || 0);
 
-    return this._enqueue(async () => {
-      const effectiveLang = targetLanguage || this.targetLanguage || "en-IN";
-      const result = await this.aiService.transcribeAudioChunk({
-        buffer,
-        mimeType,
-        filename,
-        speaker,
-        portalRole,
-        targetLanguage: effectiveLang,
-        timestampMs,
-      });
-
-      this.subtitles.push(result.subtitle);
-      this.dialogues.push(result.dialogueTurn);
-
-      if (
-        result.detectedLanguage &&
-        result.detectedLanguage !== "unknown" &&
-        result.detectedLanguage !== "auto" &&
-        !this.detectedLanguages.includes(result.detectedLanguage)
-      ) {
-        this.detectedLanguages.push(result.detectedLanguage);
-      }
-
-      const sec = Math.max(0, Number(audioSeconds) || 0);
-      this.totalAudioSeconds += sec;
-      const textChars = (
-        result.subtitle.originalText + (result.subtitle.translatedText || "")
-      ).length;
-      this.totalCostUsd = Number(
-        (
-          this.totalCostUsd +
-          this.aiService.estimateCostUsd({
-            audioSeconds: sec,
-            textChars,
-            fallbackUsed: false,
-          })
-        ).toFixed(6)
-      );
-
-      this.updatedAt = Date.now();
-
-      const payload = {
-        sessionId: this.sessionId,
-        callId: this.callId,
-        subtitle: result.subtitle,
-        dialogueTurn: result.dialogueTurn,
-        detectedLanguage: result.detectedLanguage,
-        transcript: this.getTranscript(),
-        dialogueSummary: this.getDialogueSummary(),
-        detectedLanguages: [...this.detectedLanguages],
-      };
-
-      this.emit("subtitle", payload);
-      return payload;
-    });
-  }
-
-  async addAudioBuffer({
-    buffer,
-    mimeType,
-    filename,
-    speaker = "Doctor",
-    portalRole = "doctor",
-    targetLanguage,
-    audioSeconds = 0,
-  }) {
-    if (this.status === "ended") {
-      throw new Error(`CallSession ${this.sessionId} has already ended`);
-    }
-    if (this.status === "created") {
-      this.start();
-    }
-
-    return this._enqueue(async () => {
-      const effectiveLang = targetLanguage || this.targetLanguage || "en-IN";
-      const out = await this.aiService.transcribeAudioBuffer({
-        buffer,
-        mimeType,
-        filename,
-        speaker,
-        portalRole,
-        existingSubtitles: this.subtitles,
-        existingDialogues: this.dialogues,
-        targetLanguage: effectiveLang,
-      });
-
-      this.subtitles = out.subtitles;
-      this.dialogues = out.dialogues;
-      this.detectedLanguages = out.detectedLanguages;
-
-      const sec = Math.max(0, Number(audioSeconds) || 0);
-      this.totalAudioSeconds += sec;
-      const lastSub = this.subtitles[this.subtitles.length - 1];
-      const textChars = lastSub
-        ? (lastSub.originalText + (lastSub.translatedText || "")).length
-        : 0;
-      this.totalCostUsd = Number(
-        (
-          this.totalCostUsd +
-          this.aiService.estimateCostUsd({
-            audioSeconds: sec,
-            textChars,
-            fallbackUsed: false,
-          })
-        ).toFixed(6)
-      );
-
-      this.updatedAt = Date.now();
-      this.emit("transcriptUpdated", {
-        sessionId: this.sessionId,
-        callId: this.callId,
-        ...out,
-      });
-
-      return out;
-    });
-  }
-
-  async generateSoapNote({ patient, visitType } = {}) {
-    const note = await this.aiService.generateGroundedSoapNote({
-      transcript: this.getTranscript(),
-      englishNormalizedTranscript: this.getEnglishNormalizedTranscript(),
-      dialogueSummary: this.getDialogueSummary(),
-      patient: patient || this.patient,
-      visitType: visitType || this.visitType,
+    const chunkOut = await this.aiService.transcribeAudioChunk({
+      buffer,
+      mimeType,
+      filename,
+      speaker,
+      portalRole,
+      targetLanguage: resolvedTarget,
+      timestampMs,
     });
 
-    this.latestSoapNote = note;
-    this.totalCostUsd = Number(
-      (this.totalCostUsd + (note.estimatedCostUsd || 0)).toFixed(6)
+    this.subtitles.push(chunkOut.subtitle);
+    this.dialogues.push(chunkOut.dialogueTurn);
+    this.dialogueSummary = this.aiService.formatDialogues(this.dialogues);
+    this.transcript = this.aiService.subtitlePlugin.formatTranscriptFromSubtitles(
+      this.subtitles
     );
-    this.updatedAt = Date.now();
-    this.emit("soapGenerated", {
-      sessionId: this.sessionId,
-      callId: this.callId,
-      note,
+    this.detectedLanguages = Array.from(
+      new Set(
+        this.subtitles
+          .map((s) => s.detectedLanguage)
+          .filter((lang) => lang && lang !== "unknown" && lang !== "auto")
+      )
+    );
+
+    const soapResult = await this.aiService.generateGroundedSoapNote({
+      transcript: this.transcript,
+      englishNormalizedTranscript: this.dialogueSummary || this.transcript,
+      dialogueSummary: this.dialogueSummary,
+      patient: this.patient,
+      visitType: this.visitType,
     });
 
-    return note;
-  }
+    this.soapDraft = soapResult.soapDraft;
+    const generationTimeMs = soapResult.generationTimeMs || Date.now() - startedAt;
 
-  getSnapshot() {
     return {
-      sessionId: this.sessionId,
-      callId: this.callId,
-      status: this.status,
-      visitType: this.visitType,
-      targetLanguage: this.targetLanguage,
-      metadata: this.metadata,
-      patient: this.patient,
-      createdAt: this.createdAt,
-      updatedAt: this.updatedAt,
-      endedAt: this.endedAt,
-      endReason: this.endReason,
-      subtitles: [...this.subtitles],
-      dialogues: [...this.dialogues],
-      transcript: this.getTranscript(),
-      dialogueSummary: this.getDialogueSummary(),
-      englishNormalizedTranscript: this.getEnglishNormalizedTranscript(),
-      detectedLanguages: [...this.detectedLanguages],
-      totalAudioSeconds: this.totalAudioSeconds,
-      totalCostUsd: this.totalCostUsd,
-      latestSoapNote: this.latestSoapNote,
+      detectedLanguage: chunkOut.detectedLanguage,
+      transcript: this.transcript,
+      dialogueSummary: this.dialogueSummary,
+      soapDraft: soapResult.soapDraft,
+      patientSummary: soapResult.patientSummary,
+      nextAppointment: soapResult.nextAppointment,
+      qualityScore: soapResult.qualityScore,
+      generationTimeMs,
+      withinLatencySla: generationTimeMs <= LATENCY_SLA_MS,
+      aiFallbackUsed: soapResult.fallbackUsed,
+      fallbackReason: soapResult.fallbackReason,
     };
-  }
-
-  end(reason = "completed") {
-    if (this.status === "ended") {
-      return this.getSnapshot();
-    }
-    this.status = "ended";
-    this.endReason = reason;
-    this.endedAt = Date.now();
-    this.updatedAt = this.endedAt;
-
-    const snapshot = this.getSnapshot();
-    this.emit("ended", snapshot);
-    this.removeAllListeners();
-    return snapshot;
   }
 }
 
 export class CallSessionManager extends EventEmitter {
-  constructor(aiService) {
+  constructor(aiService = new AiService()) {
     super();
     this.aiService = aiService;
     this.sessionsById = new Map();
-    this.sessionIdByCallId = new Map();
   }
 
-  createSession(config = {}, { autoStart = true } = {}) {
-    const sessionId =
-      config.sessionId ||
-      `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const callId = config.callId || sessionId;
-
-    if (this.sessionsById.has(sessionId)) {
-      throw new Error(`CallSession already exists: ${sessionId}`);
+  getOrCreateSession(options = {}) {
+    const id = options.sessionId || options.callId || `sess_${Date.now()}`;
+    let session = this.sessionsById.get(id);
+    if (!session) {
+      session = new CallSession(this.aiService, { ...options, sessionId: id });
+      this.sessionsById.set(id, session);
+      this.emit("sessionCreated", session);
+    } else if (options.callId) {
+      session.callId = options.callId;
     }
-
-    const existingCallSessionId = this.sessionIdByCallId.get(callId);
-    if (existingCallSessionId) {
-      this.endSession(existingCallSessionId, "replaced_by_new_call");
-    }
-
-    const session = new CallSession(
-      { ...config, sessionId, callId },
-      this.aiService
-    );
-
-    this.sessionsById.set(sessionId, session);
-    this.sessionIdByCallId.set(callId, sessionId);
-
-    session.on("ended", (snapshot) => {
-      this._cleanup(sessionId, callId);
-      this.emit("sessionEnded", snapshot);
-    });
-
-    session.on("subtitle", (payload) => {
-      this.emit("subtitle", payload);
-    });
-
-    session.on("soapGenerated", (payload) => {
-      this.emit("soapGenerated", payload);
-    });
-
-    if (autoStart) {
-      session.start();
-    }
-
-    this.emit("sessionCreated", session.getSnapshot());
     return session;
   }
 
-  getSession(sessionId) {
-    if (!sessionId) return undefined;
-    return this.sessionsById.get(sessionId);
-  }
-
   getSessionByCallId(callId) {
-    if (!callId) return undefined;
-    const sessionId = this.sessionIdByCallId.get(callId);
-    return sessionId ? this.sessionsById.get(sessionId) : undefined;
-  }
-
-  purgeSessionData(sessionOrCallId, reason = "consent_revoked") {
-    const session =
-      (sessionOrCallId && typeof sessionOrCallId === "object" && sessionOrCallId.purgeSensitiveData
-        ? sessionOrCallId
-        : null) ||
-      this.getSession(sessionOrCallId) ||
-      this.getSessionByCallId(sessionOrCallId);
-
-    if (!session) return null;
-    return session.purgeSensitiveData(reason);
-  }
-
-  getOrCreateSession(config = {}) {
-    const existing =
-      (config.sessionId && this.getSession(config.sessionId)) ||
-      (config.callId && this.getSessionByCallId(config.callId));
-    if (existing && existing.status !== "ended") {
-      return existing;
+    if (!callId) return null;
+    for (const session of this.sessionsById.values()) {
+      if (session.callId === callId) return session;
     }
-    return this.createSession(config);
+    return null;
   }
 
-  listActiveSessions() {
-    return Array.from(this.sessionsById.values()).filter(
-      (s) => s.status !== "ended"
-    );
-  }
-
-  endSession(sessionId, reason = "closed_by_manager") {
+  endSession(sessionId, reason = "ended") {
     const session = this.sessionsById.get(sessionId);
     if (!session) return null;
-    const snapshot = session.end(reason);
-    this._cleanup(session.sessionId, session.callId);
-    return snapshot;
+    session.end(reason);
+    this.emit("sessionEnded", { sessionId, callId: session.callId, reason });
+    return session;
   }
 
-  endAllSessions(reason = "shutdown") {
-    const snapshots = [];
-    for (const session of Array.from(this.sessionsById.values())) {
-      snapshots.push(session.end(reason));
-      this._cleanup(session.sessionId, session.callId);
+  purgeSessionData(callId, reason = "purged") {
+    for (const [id, session] of this.sessionsById.entries()) {
+      if (session.callId === callId || id === callId) {
+        session.purge();
+        this.sessionsById.delete(id);
+      }
     }
-    return snapshots;
-  }
-
-  _cleanup(sessionId, callId) {
-    this.sessionsById.delete(sessionId);
-    if (this.sessionIdByCallId.get(callId) === sessionId) {
-      this.sessionIdByCallId.delete(callId);
-    }
+    this.emit("sessionPurged", { callId, reason });
   }
 }
 
 export const aiService = new AiService();
 export const callSessionManager = new CallSessionManager(aiService);
+export default aiService;

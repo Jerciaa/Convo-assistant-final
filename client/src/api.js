@@ -1,14 +1,22 @@
 const TOKEN_KEY = "convo_assistant_final_token";
 
 export function getToken() {
-  return localStorage.getItem(TOKEN_KEY) || "";
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
 }
 
 export function setToken(token) {
-  if (token) {
-    localStorage.setItem(TOKEN_KEY, token);
-  } else {
-    localStorage.removeItem(TOKEN_KEY);
+  try {
+    if (token) {
+      localStorage.setItem(TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage access errors
   }
 }
 
@@ -43,7 +51,7 @@ export async function apiRequest(path, options = {}) {
 }
 
 export async function sendCallSignal(visitId, signalPayload) {
-  return apiRequest(`/visits/${visitId}/webrtc-signal`, {
+  return apiRequest(`/visits/${visitId}/signal`, {
     method: "POST",
     body: JSON.stringify(signalPayload),
   });
@@ -51,7 +59,7 @@ export async function sendCallSignal(visitId, signalPayload) {
 
 export async function pollCallSignals(visitId, role, since = 0) {
   const params = new URLSearchParams({ role, since: String(since) });
-  return apiRequest(`/visits/${visitId}/webrtc-signal?${params.toString()}`);
+  return apiRequest(`/visits/${visitId}/signal?${params.toString()}`);
 }
 
 export async function uploadSpeechChunk({ visitId, role, blob, mimeType }) {

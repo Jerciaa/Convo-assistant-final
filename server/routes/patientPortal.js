@@ -4,7 +4,7 @@ import mongoose from "mongoose";
 import Visit from "../models/Visit.js";
 import Patient from "../models/Patient.js";
 import AuditLog from "../models/AuditLog.js";
-import { callSessionManager } from "../services/aiService.js";
+import { SUPPORTED_LANGUAGES, callSessionManager } from "../services/aiService.js";
 
 const router = express.Router();
 const upload = multer({
@@ -33,18 +33,7 @@ const ALLOWED_LOGIN_PATIENTS = [
   },
 ];
 
-const PORTAL_LANGUAGES = [
-  { code: "en-IN", label: "English" },
-  { code: "hi-IN", label: "Hindi" },
-  { code: "ta-IN", label: "Tamil" },
-  { code: "ml-IN", label: "Malayalam" },
-  { code: "te-IN", label: "Telugu" },
-  { code: "kn-IN", label: "Kannada" },
-  { code: "bn-IN", label: "Bengali" },
-  { code: "mr-IN", label: "Marathi" },
-  { code: "gu-IN", label: "Gujarati" },
-  { code: "pa-IN", label: "Punjabi" },
-];
+const PORTAL_LANGUAGES = SUPPORTED_LANGUAGES.slice(0, 10);
 
 function isValidObjectId(id) {
   return typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
@@ -221,18 +210,51 @@ function serializePatientVisit(visitDoc) {
     .filter((item) => String(item?.role || "").toLowerCase() === "doctor")
     .map((item) => item.candidate)
     .filter(Boolean);
+  const patientIceCandidates = iceList
+    .filter((item) => String(item?.role || "").toLowerCase() === "patient")
+    .map((item) => item.candidate)
+    .filter(Boolean);
 
+  const dualConsented =
+    v.consentStatus === "GRANTED" &&
+    v.doctorConsent === "GRANTED" &&
+    v.patientConsent === "GRANTED";
+
+  const isApproved = v.status === "APPROVED";
   const callActive = Boolean(v.callActive);
+
+  const soapFinal =
+    v.soapFinal && (v.soapFinal.subjective || v.soapFinal.plan || v.soapFinal.assessment)
+      ? v.soapFinal
+      : isApproved && v.soapDraft
+      ? {
+          subjective: v.soapDraft.subjective || "",
+          objective: v.soapDraft.objective || "",
+          assessment: v.soapDraft.assessment || "",
+          plan: v.soapDraft.plan || "",
+        }
+      : { subjective: "", objective: "", assessment: "", plan: "" };
 
   return {
     ...v,
     callId: getCallIdForVisit(v),
     callActive,
     callStatus: derivePatientCallStatus({ ...v, signaling: sig }, callActive),
-    webrtcOffer: sig.offer || null,
-    webrtcAnswer: sig.answer || null,
-    doctorIceCandidates,
-    patientSummary: v.status === "APPROVED" ? v.patientSummary || "" : "",
+    webrtcOffer: callActive ? sig.offer || null : null,
+    webrtcAnswer: callActive ? sig.answer || null : null,
+    doctorIceCandidates: callActive ? doctorIceCandidates : [],
+    patientIceCandidates: callActive ? patientIceCandidates : [],
+    subtitles: dualConsented ? v.subtitles || [] : [],
+    dialogues: dualConsented ? v.dialogues || [] : [],
+    dialogueSummary: dualConsented ? v.dialogueSummary || "" : "",
+    transcript: dualConsented ? v.transcript || "" : "",
+    detectedLanguages: dualConsented ? v.detectedLanguages || [] : [],
+    soapDraft: dualConsented
+      ? v.soapDraft || { subjective: "", objective: "", assessment: "", plan: "", verifyFlags: [] }
+      : { subjective: "", objective: "", assessment: "", plan: "", verifyFlags: [] },
+    soapFinal: isApproved ? soapFinal : { subjective: "", objective: "", assessment: "", plan: "" },
+    patientSummary: isApproved ? v.patientSummary || "" : "",
+    nextAppointment: isApproved ? v.nextAppointment || "" : "",
   };
 }
 
@@ -330,6 +352,8 @@ router.get("/visits", async (req, res, next) => {
     }
 
     const visits = await Visit.find({ $or: orClauses })
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
       .sort({ updatedAt: -1 })
       .limit(50)
       .lean();
@@ -434,7 +458,10 @@ router.get("/visits/:visitId", async (req, res, next) => {
       return res.status(400).json({ error: "Invalid visit ID" });
     }
 
-    const visit = await Visit.findById(req.params.visitId).lean();
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
+      .lean();
     if (!visit) {
       return res.status(404).json({ error: "Visit not found" });
     }
@@ -458,6 +485,7 @@ async function applyPatientConsentChange(visit, nextConsent, actorId = "") {
     visit.dialogueSummary = "";
     visit.subtitles = [];
     visit.dialogues = [];
+    visit.detectedLanguages = [];
     visit.soapDraft = {
       subjective: "",
       objective: "",
@@ -465,7 +493,14 @@ async function applyPatientConsentChange(visit, nextConsent, actorId = "") {
       plan: "",
       verifyFlags: [],
     };
+    visit.soapFinal = {
+      subjective: "",
+      objective: "",
+      assessment: "",
+      plan: "",
+    };
     visit.patientSummary = "";
+    visit.nextAppointment = "";
 
     const callId = getCallIdForVisit(visit);
     callSessionManager.purgeSessionData(callId, "patient_consent_revoked");
@@ -509,7 +544,11 @@ router.post("/visits/:visitId/consent/grant", async (req, res, next) => {
       return res.status(404).json({ error: "Visit not found" });
     }
     await applyPatientConsentChange(visit, "GRANTED", req.body?.actorId || "");
-    res.json({ visit: serializePatientVisit(visit) });
+    const populated = await Visit.findById(visit._id)
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
+      .lean();
+    res.json({ visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
   }
@@ -525,7 +564,11 @@ router.post("/visits/:visitId/consent/revoke", async (req, res, next) => {
       return res.status(404).json({ error: "Visit not found" });
     }
     await applyPatientConsentChange(visit, "REVOKED", req.body?.actorId || "");
-    res.json({ visit: serializePatientVisit(visit) });
+    const populated = await Visit.findById(visit._id)
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
+      .lean();
+    res.json({ visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
   }
@@ -552,13 +595,17 @@ router.post("/visits/:visitId/consent", async (req, res, next) => {
     }
 
     await applyPatientConsentChange(visit, nextConsent, req.body?.actorId || "");
+    const populated = await Visit.findById(visit._id)
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
+      .lean();
 
     res.json({
       visitId: visit._id,
       consentStatus: visit.consentStatus,
       doctorConsent: visit.doctorConsent,
       patientConsent: visit.patientConsent,
-      visit: serializePatientVisit(visit),
+      visit: serializePatientVisit(populated),
     });
   } catch (err) {
     next(err);
@@ -588,6 +635,7 @@ async function handlePatientSignaling(visit, { type, payload, actorId = "" }) {
     visit.callActive = false;
     visit.signaling.offer = null;
     visit.signaling.answer = null;
+    visit.signaling.iceCandidates = [];
     const session = callSessionManager.getSessionByCallId(getCallIdForVisit(visit));
     if (session) {
       callSessionManager.endSession(session.sessionId, `patient_${normalizedType}`);
@@ -622,11 +670,15 @@ router.post("/visits/:visitId/signal", async (req, res, next) => {
 
     const { type, payload, actorId = "" } = req.body || {};
     await handlePatientSignaling(visit, { type, payload, actorId });
+    const populated = await Visit.findById(visit._id)
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
+      .lean();
 
     res.json({
       ok: true,
       signaling: visit.signaling,
-      visit: serializePatientVisit(visit),
+      visit: serializePatientVisit(populated),
     });
   } catch (err) {
     if (err.statusCode) {
@@ -650,7 +702,11 @@ router.post("/visits/:visitId/call/answer", async (req, res, next) => {
       payload: req.body?.answer || req.body?.payload || null,
       actorId: req.body?.actorId || "",
     });
-    res.json({ ok: true, visit: serializePatientVisit(visit) });
+    const populated = await Visit.findById(visit._id)
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
+      .lean();
+    res.json({ ok: true, visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
   }
@@ -670,7 +726,11 @@ router.post("/visits/:visitId/call/ice", async (req, res, next) => {
       payload: req.body?.candidate || req.body?.payload || null,
       actorId: req.body?.actorId || "",
     });
-    res.json({ ok: true, visit: serializePatientVisit(visit) });
+    const populated = await Visit.findById(visit._id)
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
+      .lean();
+    res.json({ ok: true, visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
   }
@@ -689,7 +749,11 @@ router.post("/visits/:visitId/call/end", async (req, res, next) => {
       type: "hangup",
       actorId: req.body?.actorId || "",
     });
-    res.json({ ok: true, visit: serializePatientVisit(visit) });
+    const populated = await Visit.findById(visit._id)
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
+      .lean();
+    res.json({ ok: true, visit: serializePatientVisit(populated) });
   } catch (err) {
     next(err);
   }
@@ -713,8 +777,10 @@ router.post("/visits/:visitId/audio-chunk", upload.single("audio"), async (req, 
       visit.patientConsent === "GRANTED";
 
     if (!dualConsented) {
-      return res.status(403).json({
-        error: "Dual consent must be granted before streaming patient audio",
+      return res.json({
+        ok: true,
+        stored: false,
+        reason: "consent_not_granted",
       });
     }
 
@@ -753,10 +819,32 @@ router.post("/visits/:visitId/audio-chunk", upload.single("audio"), async (req, 
     visit.subtitles = session.subtitles;
     visit.dialogues = session.dialogues;
     visit.detectedLanguages = session.detectedLanguages;
+    if (chunkResult.soapDraft) {
+      visit.soapDraft = {
+        ...(visit.soapDraft || {}),
+        ...chunkResult.soapDraft,
+      };
+    }
+    if (typeof chunkResult.qualityScore === "number") {
+      visit.qualityScore = chunkResult.qualityScore;
+    }
+    if (typeof chunkResult.generationTimeMs === "number") {
+      visit.generationTimeMs = chunkResult.generationTimeMs;
+      visit.withinLatencySla = chunkResult.generationTimeMs <= 90000;
+    }
+    if (typeof chunkResult.aiFallbackUsed === "boolean") {
+      visit.aiFallbackUsed = chunkResult.aiFallbackUsed;
+      visit.fallbackReason = chunkResult.fallbackReason || "";
+    }
+
     await visit.save();
+    const populated = await Visit.findById(visit._id)
+      .populate("patientId", "name email patientCode language availabilityStatus")
+      .populate("doctorId", "name email")
+      .lean();
 
     await writePatientAudit({
-      visit,
+      visit: populated,
       actorId: req.body?.actorId || "",
       action: "PATIENT_AUDIO_CHUNK_PROCESSED",
       details: `Processed Patient chunk (${chunkResult.detectedLanguage})`,
@@ -764,9 +852,110 @@ router.post("/visits/:visitId/audio-chunk", upload.single("audio"), async (req, 
 
     res.json({
       ok: true,
+      stored: true,
       ...chunkResult,
-      visit: serializePatientVisit(visit),
+      visit: serializePatientVisit(populated),
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Download approved visit summary
+router.get("/visits/:visitId/summary/download", async (req, res, next) => {
+  try {
+    if (!isValidObjectId(req.params.visitId)) {
+      return res.status(400).json({ error: "Invalid visit ID" });
+    }
+    const visit = await Visit.findById(req.params.visitId)
+      .populate("patientId", "name patientCode")
+      .populate("doctorId", "name")
+      .lean();
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found" });
+    }
+    if (visit.status !== "APPROVED") {
+      return res.status(403).json({ error: "Visit summary is only available after doctor approval" });
+    }
+
+    const note =
+      visit.soapFinal && (visit.soapFinal.subjective || visit.soapFinal.plan || visit.soapFinal.assessment)
+        ? visit.soapFinal
+        : visit.soapDraft || {};
+
+    const lines = [
+      `Patient: ${visit.patientName || visit.patientId?.name || "Patient"} (${visit.patientCode || visit.patientId?.patientCode || ""})`,
+      `Doctor: ${visit.doctorId?.name || visit.doctorName || "Doctor"}`,
+      `Visit Type: ${visit.visitType}`,
+      `Status: ${visit.status}`,
+      "",
+      "Approved Summary:",
+      visit.patientSummary || "Approved visit complete.",
+      "",
+      `Next Appointment: ${visit.nextAppointment || "To be confirmed"}`,
+      "",
+      "Care Plan:",
+      note.plan || "",
+    ];
+
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="visit_${String(visit._id)}_summary.txt"`
+    );
+    res.send(lines.join("\n"));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Download approved SOAP archive for current patient
+router.get("/soap-archive/download", async (req, res, next) => {
+  try {
+    const patient = await findMatchingPatient(req);
+    const orClauses = [];
+    if (patient?._id && isValidObjectId(String(patient._id))) {
+      orClauses.push({ patientId: patient._id });
+    }
+    if (patient?.name) {
+      orClauses.push({ patientName: new RegExp(`^${escapeRegex(patient.name)}$`, "i") });
+    }
+    if (patient?.patientCode) {
+      orClauses.push({ patientCode: new RegExp(`^${escapeRegex(patient.patientCode)}$`, "i") });
+    }
+
+    const approvedVisits =
+      orClauses.length > 0
+        ? await Visit.find({ $or: orClauses, status: "APPROVED" }).sort({ updatedAt: -1 }).lean()
+        : [];
+
+    const content =
+      approvedVisits.length > 0
+        ? approvedVisits
+            .map((v, idx) => {
+              const note =
+                v.soapFinal && (v.soapFinal.subjective || v.soapFinal.plan || v.soapFinal.assessment)
+                  ? v.soapFinal
+                  : v.soapDraft || {};
+              return [
+                `--- Visit #${idx + 1}: ${v.visitType} ---`,
+                `Summary: ${v.patientSummary || ""}`,
+                `Next Appointment: ${v.nextAppointment || ""}`,
+                `Subjective: ${note.subjective || ""}`,
+                `Objective: ${note.objective || ""}`,
+                `Assessment: ${note.assessment || ""}`,
+                `Plan: ${note.plan || ""}`,
+              ].join("\n");
+            })
+            .join("\n\n")
+        : `No approved SOAP notes found for ${patient?.name || "patient"}.`;
+
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${patient?.patientCode || "patient"}_soap_archive.txt"`
+    );
+    res.send(content);
   } catch (err) {
     next(err);
   }

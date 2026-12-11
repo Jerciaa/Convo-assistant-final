@@ -106,6 +106,7 @@ export default function DoctorWorkspace({ doctor }) {
   const chunksRef = useRef([]);
   const recordStreamRef = useRef(null);
   const callStreamRef = useRef(null);
+  const inboundStreamRef = useRef(null);
   const pcRef = useRef(null);
   const remoteAudioRef = useRef(null);
   const appliedAnswerRef = useRef("");
@@ -141,6 +142,8 @@ export default function DoctorWorkspace({ doctor }) {
   const teardownLocalMediaAndPeer = useCallback(() => {
     if (pcRef.current) {
       try {
+        pcRef.current.ontrack = null;
+        pcRef.current.onicecandidate = null;
         pcRef.current.close();
       } catch {
         // Ignore peer connection close errors
@@ -151,12 +154,22 @@ export default function DoctorWorkspace({ doctor }) {
       callStreamRef.current.getTracks().forEach((t) => t.stop());
       callStreamRef.current = null;
     }
+    if (inboundStreamRef.current) {
+      inboundStreamRef.current.getTracks().forEach((t) => {
+        try {
+          inboundStreamRef.current.removeTrack(t);
+        } catch {
+          // Ignore track removal errors
+        }
+      });
+    }
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
     }
     appliedAnswerRef.current = "";
     appliedCandidateCountRef.current = 0;
     queuedCandidatesRef.current = [];
+    callPhaseRef.current = "idle";
     setCallPhase("idle");
   }, []);
 
@@ -202,11 +215,17 @@ export default function DoctorWorkspace({ doctor }) {
 
   function syncVisitState(visit) {
     setActiveVisit(visit);
-    if (!visit?.callActive) {
+    if (callPhaseRef.current === "ringing" && !visit?.webrtcAnswer && !pcRef.current) {
+      return;
+    }
+    if (!visit?.callActive && !pcRef.current) {
+      callPhaseRef.current = "idle";
       setCallPhase("idle");
     } else if (visit?.webrtcAnswer) {
+      callPhaseRef.current = "connected";
       setCallPhase("connected");
-    } else {
+    } else if (visit?.callActive) {
+      callPhaseRef.current = "ringing";
       setCallPhase("ringing");
     }
 
@@ -260,7 +279,12 @@ export default function DoctorWorkspace({ doctor }) {
       if (targetId) {
         const updated = loadedVisits.find((v) => v._id === targetId);
         if (updated) {
-          if (!updated.callActive) {
+          if (
+            updated.callActive === false &&
+            callPhaseRef.current === "connected" &&
+            pcRef.current &&
+            pcRef.current.connectionState !== "connecting"
+          ) {
             teardownLocalMediaAndPeer();
           }
           syncVisitState(updated);
@@ -298,7 +322,12 @@ export default function DoctorWorkspace({ doctor }) {
           const current = list.find((v) => v._id === currentId);
           if (!current) return;
 
-          if (!current.callActive && callPhaseRef.current !== "idle") {
+          if (
+            current.callActive === false &&
+            callPhaseRef.current === "connected" &&
+            pcRef.current &&
+            pcRef.current.connectionState !== "connecting"
+          ) {
             teardownLocalMediaAndPeer();
             stopRecordingStream();
             setStatusMessage(
@@ -309,6 +338,7 @@ export default function DoctorWorkspace({ doctor }) {
             current.webrtcAnswer &&
             callPhaseRef.current === "ringing"
           ) {
+            callPhaseRef.current = "connected";
             setCallPhase("connected");
             setStatusMessage("Patient answered. Two-way voice call connected.");
           }
@@ -352,16 +382,23 @@ export default function DoctorWorkspace({ doctor }) {
   useEffect(() => {
     const pc = pcRef.current;
     const answer = activeVisit?.webrtcAnswer;
-    if (!pc || !answer || appliedAnswerRef.current === JSON.stringify(answer)) return;
+    if (!pc || pc.signalingState === "closed" || !answer) return;
+    const serialized = JSON.stringify(answer);
+    if (appliedAnswerRef.current === serialized) return;
 
-    appliedAnswerRef.current = JSON.stringify(answer);
+    appliedAnswerRef.current = serialized;
     pc.setRemoteDescription(new RTCSessionDescription(answer))
       .then(async () => {
+        if (!pcRef.current || pcRef.current.signalingState === "closed") return;
         while (queuedCandidatesRef.current.length > 0) {
           const cand = queuedCandidatesRef.current.shift();
-          await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          await pcRef.current.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
         }
+        callPhaseRef.current = "connected";
         setCallPhase("connected");
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.play().catch(() => {});
+        }
         setStatusMessage("Patient answered. Two-way voice audio is live.");
       })
       .catch(() => {});
@@ -370,7 +407,7 @@ export default function DoctorWorkspace({ doctor }) {
   useEffect(() => {
     const pc = pcRef.current;
     const candidates = activeVisit?.patientIceCandidates || [];
-    if (!pc || candidates.length <= appliedCandidateCountRef.current) {
+    if (!pc || pc.signalingState === "closed" || candidates.length <= appliedCandidateCountRef.current) {
       return;
     }
 
@@ -469,6 +506,7 @@ export default function DoctorWorkspace({ doctor }) {
     if (!activeVisit) return null;
     const visitId = activeVisit._id;
     teardownLocalMediaAndPeer();
+    callPhaseRef.current = "ringing";
     setCallPhase("ringing");
 
     const localStream = await navigator.mediaDevices.getUserMedia({
@@ -480,6 +518,14 @@ export default function DoctorWorkspace({ doctor }) {
       video: false,
     });
     callStreamRef.current = localStream;
+
+    const inboundStream = new MediaStream();
+    inboundStreamRef.current = inboundStream;
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = inboundStream;
+      remoteAudioRef.current.muted = false;
+      remoteAudioRef.current.volume = 1.0;
+    }
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
     pcRef.current = pc;
@@ -493,12 +539,22 @@ export default function DoctorWorkspace({ doctor }) {
     });
 
     pc.ontrack = (event) => {
-      const audioEl = remoteAudioRef.current;
-      if (!audioEl) return;
-      audioEl.srcObject = event.streams?.[0] || new MediaStream([event.track]);
-      audioEl.muted = false;
-      audioEl.volume = 1.0;
-      audioEl.play().catch(() => {});
+      if (event.track) {
+        inboundStream.addTrack(event.track);
+      }
+      if (event.streams && event.streams[0]) {
+        event.streams[0].getAudioTracks().forEach((t) => {
+          if (!inboundStream.getTracks().some((existing) => existing.id === t.id)) {
+            inboundStream.addTrack(t);
+          }
+        });
+      }
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.srcObject = inboundStream;
+        remoteAudioRef.current.muted = false;
+        remoteAudioRef.current.volume = 1.0;
+        remoteAudioRef.current.play().catch(() => {});
+      }
     };
 
     pc.onicecandidate = (event) => {
@@ -508,8 +564,6 @@ export default function DoctorWorkspace({ doctor }) {
     };
 
     if (remoteAudioRef.current) {
-      remoteAudioRef.current.muted = false;
-      remoteAudioRef.current.volume = 1.0;
       remoteAudioRef.current.play().catch(() => {});
     }
 
@@ -534,7 +588,7 @@ export default function DoctorWorkspace({ doctor }) {
     setErrorMessage("");
     setBusyAction("call");
 
-    const currentlyCalling = Boolean(activeVisit?.callActive || callPhase !== "idle");
+    const currentlyCalling = Boolean(callPhaseRef.current !== "idle" || pcRef.current);
 
     try {
       if (!currentlyCalling) {
@@ -727,9 +781,10 @@ export default function DoctorWorkspace({ doctor }) {
     doctorConsentState === "GRANTED" &&
     patientConsentState === "GRANTED";
   const isRinging = Boolean(
-    activeVisit?.callActive && !activeVisit?.webrtcAnswer && callPhase !== "connected"
+    callPhase === "ringing" ||
+      (activeVisit?.callActive && !activeVisit?.webrtcAnswer && callPhase !== "connected")
   );
-  const callIsActive = Boolean(activeVisit?.callActive || callPhase === "connected");
+  const callIsActive = Boolean(callPhase === "connected" || isRinging || activeVisit?.callActive);
   const verifyFlags = activeVisit?.soapDraft?.verifyFlags || [];
 
   function getTurnRoleLabel(sub) {
@@ -849,7 +904,7 @@ export default function DoctorWorkspace({ doctor }) {
                 <div className="status-group">
                   <span className="badge">
                     {callIsActive ? <PhoneCall size={13} /> : <PhoneOff size={13} />}
-                    Call: {isRinging ? "RINGING" : callIsActive ? "CONNECTED" : "DISCONNECTED"}
+                    Call: {isRinging ? "RINGING" : callPhase === "connected" || activeVisit?.webrtcAnswer ? "CONNECTED" : "DISCONNECTED"}
                   </span>
                   <span className="badge">
                     {doctorConsentState === "GRANTED" ? (
@@ -901,7 +956,7 @@ export default function DoctorWorkspace({ doctor }) {
                       : "Ringing..."
                     : isRinging
                     ? "Cancel Ring"
-                    : callIsActive
+                    : callPhase === "connected" || activeVisit?.webrtcAnswer
                     ? "Cut Call"
                     : "Call"}
                 </button>
