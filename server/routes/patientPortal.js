@@ -50,60 +50,141 @@ function isValidObjectId(id) {
   return typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
 }
 
+function escapeRegex(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function decodeJwtPayloadIfPresent(req) {
+  const auth = String(req.headers?.authorization || "");
+  if (!auth.toLowerCase().startsWith("bearer ")) return null;
+  const token = auth.slice(7).trim();
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const normalized = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const json = Buffer.from(normalized, "base64").toString("utf8");
+    const parsed = JSON.parse(json);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function getCallIdForVisit(visit) {
   return visit?.callId || `call_${String(visit._id)}`;
 }
 
 function resolvePatientQuery(req) {
+  const tokenPayload = decodeJwtPayloadIfPresent(req) || {};
   const rawId =
     req.query?.patientId ||
     req.body?.patientId ||
+    req.headers?.["x-patient-id"] ||
     req.user?.patientId ||
     req.user?._id ||
+    tokenPayload?.patientId ||
+    tokenPayload?._id ||
+    tokenPayload?.id ||
+    tokenPayload?.sub ||
     "";
+
   const rawEmail = String(
-    req.query?.email || req.body?.email || req.user?.email || ""
+    req.query?.email ||
+      req.body?.email ||
+      req.headers?.["x-patient-email"] ||
+      req.user?.email ||
+      tokenPayload?.email ||
+      ""
   )
     .trim()
     .toLowerCase();
+
   const rawName = String(
-    req.query?.name || req.body?.name || req.user?.name || ""
+    req.query?.name ||
+      req.body?.name ||
+      req.headers?.["x-patient-name"] ||
+      req.user?.name ||
+      tokenPayload?.name ||
+      ""
   )
     .trim()
     .toLowerCase();
+
+  const rawCode = String(
+    req.query?.patientCode ||
+      req.body?.patientCode ||
+      req.headers?.["x-patient-code"] ||
+      req.user?.patientCode ||
+      tokenPayload?.patientCode ||
+      ""
+  )
+    .trim()
+    .toUpperCase();
 
   if (rawId && isValidObjectId(String(rawId))) {
     return { _id: new mongoose.Types.ObjectId(String(rawId)) };
   }
   if (rawEmail) {
-    return { email: new RegExp(`^${rawEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") };
+    return { email: new RegExp(`^${escapeRegex(rawEmail)}$`, "i") };
+  }
+  if (rawCode) {
+    return { patientCode: new RegExp(`^${escapeRegex(rawCode)}$`, "i") };
   }
   if (rawName) {
-    return { name: new RegExp(`^${rawName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") };
+    return { name: new RegExp(`^${escapeRegex(rawName)}$`, "i") };
   }
   return null;
 }
 
 async function findMatchingPatient(req) {
+  const tokenPayload = decodeJwtPayloadIfPresent(req) || {};
   const query = resolvePatientQuery(req);
   if (query) {
     const doc = await Patient.findOne(query).lean();
     if (doc) return doc;
   }
 
-  const rawEmail = String(req.query?.email || req.user?.email || "").trim().toLowerCase();
-  const rawName = String(req.query?.name || req.user?.name || "").trim().toLowerCase();
+  const rawEmail = String(
+    req.query?.email ||
+      req.headers?.["x-patient-email"] ||
+      req.user?.email ||
+      tokenPayload?.email ||
+      ""
+  )
+    .trim()
+    .toLowerCase();
+  const rawName = String(
+    req.query?.name ||
+      req.headers?.["x-patient-name"] ||
+      req.user?.name ||
+      tokenPayload?.name ||
+      ""
+  )
+    .trim()
+    .toLowerCase();
+  const rawCode = String(
+    req.query?.patientCode ||
+      req.headers?.["x-patient-code"] ||
+      req.user?.patientCode ||
+      tokenPayload?.patientCode ||
+      ""
+  )
+    .trim()
+    .toUpperCase();
+
   const preset = ALLOWED_LOGIN_PATIENTS.find(
     (p) =>
       (rawEmail && p.email.toLowerCase() === rawEmail) ||
-      (rawName && p.name.toLowerCase() === rawName)
+      (rawName && p.name.toLowerCase() === rawName) ||
+      (rawCode && p.patientCode.toUpperCase() === rawCode)
   );
 
   if (preset) {
     const byPreset = await Patient.findOne({
       $or: [
-        { email: new RegExp(`^${preset.email}$`, "i") },
-        { name: new RegExp(`^${preset.name}$`, "i") },
+        { email: new RegExp(`^${escapeRegex(preset.email)}$`, "i") },
+        { name: new RegExp(`^${escapeRegex(preset.name)}$`, "i") },
+        { patientCode: new RegExp(`^${escapeRegex(preset.patientCode)}$`, "i") },
       ],
     }).lean();
     if (byPreset) return byPreset;
@@ -121,6 +202,13 @@ async function findMatchingPatient(req) {
   return null;
 }
 
+function derivePatientCallStatus(v, callActive) {
+  const sig = v?.signaling || {};
+  if (!callActive) return "IDLE";
+  if (sig.answer) return "CONNECTED";
+  return "RINGING";
+}
+
 function serializePatientVisit(visitDoc) {
   const v =
     visitDoc && typeof visitDoc.toObject === "function"
@@ -134,10 +222,13 @@ function serializePatientVisit(visitDoc) {
     .map((item) => item.candidate)
     .filter(Boolean);
 
+  const callActive = Boolean(v.callActive);
+
   return {
     ...v,
     callId: getCallIdForVisit(v),
-    callActive: Boolean(v.callActive),
+    callActive,
+    callStatus: derivePatientCallStatus({ ...v, signaling: sig }, callActive),
     webrtcOffer: sig.offer || null,
     webrtcAnswer: sig.answer || null,
     doctorIceCandidates,
@@ -217,20 +308,31 @@ router.patch("/me/availability", async (req, res, next) => {
 router.get("/visits", async (req, res, next) => {
   try {
     const patient = await findMatchingPatient(req);
-    const filter = {};
+    const orClauses = [];
 
     if (patient?._id && isValidObjectId(String(patient._id))) {
-      filter.$or = [{ patientId: patient._id }];
-      if (patient.name) {
-        filter.$or.push({ patientName: new RegExp(`^${patient.name}$`, "i") });
-      }
-    } else if (req.query?.name) {
-      filter.patientName = new RegExp(`^${String(req.query.name).trim()}$`, "i");
-    } else {
+      orClauses.push({ patientId: patient._id });
+    }
+    if (patient?.name) {
+      orClauses.push({ patientName: new RegExp(`^${escapeRegex(patient.name)}$`, "i") });
+    }
+    if (patient?.patientCode) {
+      orClauses.push({ patientCode: new RegExp(`^${escapeRegex(patient.patientCode)}$`, "i") });
+    }
+    if (req.query?.name) {
+      orClauses.push({
+        patientName: new RegExp(`^${escapeRegex(String(req.query.name).trim())}$`, "i"),
+      });
+    }
+
+    if (orClauses.length === 0) {
       return res.json({ visits: [] });
     }
 
-    const visits = await Visit.find(filter).sort({ updatedAt: -1 }).limit(50).lean();
+    const visits = await Visit.find({ $or: orClauses })
+      .sort({ updatedAt: -1 })
+      .limit(50)
+      .lean();
     res.json({ visits: visits.map(serializePatientVisit) });
   } catch (err) {
     next(err);
@@ -265,6 +367,8 @@ router.get("/visits/:visitId/stream", async (req, res, next) => {
     sendEvent("connected", {
       visitId: String(visit._id),
       callId,
+      callActive: Boolean(visit.callActive),
+      callStatus: derivePatientCallStatus(visit, Boolean(visit.callActive)),
       consentStatus: visit.consentStatus,
       doctorConsent: visit.doctorConsent,
       patientConsent: visit.patientConsent,
@@ -476,11 +580,17 @@ async function handlePatientSignaling(visit, { type, payload, actorId = "" }) {
         createdAt: new Date(),
       });
     }
-  } else if (normalizedType === "hangup" || normalizedType === "end") {
+  } else if (
+    normalizedType === "hangup" ||
+    normalizedType === "end" ||
+    normalizedType === "decline"
+  ) {
     visit.callActive = false;
+    visit.signaling.offer = null;
+    visit.signaling.answer = null;
     const session = callSessionManager.getSessionByCallId(getCallIdForVisit(visit));
     if (session) {
-      callSessionManager.endSession(session.sessionId, "patient_hangup");
+      callSessionManager.endSession(session.sessionId, `patient_${normalizedType}`);
     }
   } else {
     const err = new Error(`Unsupported patient signaling type: ${type}`);
@@ -498,7 +608,7 @@ async function handlePatientSignaling(visit, { type, payload, actorId = "" }) {
   });
 }
 
-// Patient WebRTC signaling (answer, ice-candidate, hangup)
+// Patient WebRTC signaling (answer, ice-candidate, hangup, decline)
 router.post("/visits/:visitId/signal", async (req, res, next) => {
   try {
     if (!isValidObjectId(req.params.visitId)) {

@@ -144,7 +144,7 @@ export default function PatientPortal({ patient: initialPatient }) {
           body: JSON.stringify({ candidate: payload, role: "patient" }),
         });
       }
-      if (type === "hangup") {
+      if (type === "hangup" || type === "decline") {
         return apiRequest(`/patient-portal/visits/${visitId}/call/end`, {
           method: "POST",
         });
@@ -307,19 +307,23 @@ export default function PatientPortal({ patient: initialPatient }) {
     if (!activeVisit || busyAction) return;
     setErrorMessage("");
     setBusyAction("consent");
-    const shouldGrant = activeVisit.patientConsent !== "GRANTED";
-    const endpoint = shouldGrant ? "consent/grant" : "consent/revoke";
+    const nextPatientConsent =
+      activeVisit.patientConsent === "GRANTED" ? "REVOKED" : "GRANTED";
 
-    if (!shouldGrant) {
+    if (nextPatientConsent !== "GRANTED") {
       stopRecordingStream();
     }
 
     try {
-      const res = await apiRequest(`/patient-portal/visits/${activeVisit._id}/${endpoint}`, {
-        method: "POST",
+      const res = await apiRequest(`/visits/${activeVisit._id}/consent`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          patientConsent: nextPatientConsent,
+          actorRole: "patient",
+        }),
       });
       await refreshPatientData(activeVisit._id);
-      if (shouldGrant) {
+      if (nextPatientConsent === "GRANTED") {
         setStatusMessage(
           res.visit?.consentStatus === "GRANTED"
             ? "Dual consent active: subtitles and SOAP generation enabled."
@@ -423,6 +427,23 @@ export default function PatientPortal({ patient: initialPatient }) {
     }
   }
 
+  async function handleDeclineIncomingCall() {
+    if (!activeVisit || busyAction) return;
+    setErrorMessage("");
+    setBusyAction("call");
+    try {
+      stopRecordingStream();
+      teardownCallMedia();
+      await sendPatientSignal(activeVisit._id, "hangup", null);
+      await refreshPatientData(activeVisit._id);
+      setStatusMessage("Incoming call declined.");
+    } catch (err) {
+      setErrorMessage(err.message || "Failed to decline call");
+    } finally {
+      setBusyAction("");
+    }
+  }
+
   async function sendPatientChunk(blob) {
     if (!activeVisit || !blob || blob.size === 0) return;
     const formData = new FormData();
@@ -434,7 +455,7 @@ export default function PatientPortal({ patient: initialPatient }) {
     formData.append("mode", subtitleMode);
     formData.append("timestampMs", String(Date.now()));
 
-    const res = await apiRequest(`/patient-portal/visits/${activeVisit._id}/subtitle-chunk`, {
+    const res = await apiRequest(`/visits/${activeVisit._id}/audio-chunk`, {
       method: "POST",
       body: formData,
     });
@@ -549,6 +570,7 @@ export default function PatientPortal({ patient: initialPatient }) {
       activeVisit.doctorConsent === "GRANTED" &&
       activeVisit.patientConsent === "GRANTED"
   );
+  const isIncomingRinging = Boolean(activeVisit?.callActive && !inVoiceCall);
   const callIsActive = Boolean(activeVisit?.callActive || inVoiceCall);
   const isApproved = activeVisit?.status === "APPROVED";
   const finalNote =
@@ -648,6 +670,40 @@ export default function PatientPortal({ patient: initialPatient }) {
         {statusMessage && <div className="alert-info">{statusMessage}</div>}
         {errorMessage && <div className="alert-error">{errorMessage}</div>}
 
+        {isIncomingRinging && activeVisit && (
+          <div className="card incoming-call-banner" role="alert">
+            <div>
+              <strong>
+                <PhoneCall size={16} /> Incoming Consultation Call — Ringing...
+              </strong>
+              <p className="muted">
+                {activeVisit.doctorId?.name || "Doctor"} is calling for{" "}
+                {activeVisit.visitType || "Consultation"}.
+              </p>
+            </div>
+            <div className="action-bar">
+              <button
+                type="button"
+                className="btn btn-success"
+                onClick={handleToggleCall}
+                disabled={busyAction === "call"}
+              >
+                <PhoneCall size={15} />
+                Accept Call
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={handleDeclineIncomingCall}
+                disabled={busyAction === "call"}
+              >
+                <PhoneOff size={15} />
+                Decline
+              </button>
+            </div>
+          </div>
+        )}
+
         {!activeVisit ? (
           <div className="card empty-state">
             <FileText size={32} />
@@ -665,9 +721,25 @@ export default function PatientPortal({ patient: initialPatient }) {
                   </p>
                 </div>
                 <div className="status-group">
-                  <span className="badge">Call: {callIsActive ? "CONNECTED" : "IDLE"}</span>
-                  <span className="badge">Patient Consent: {activeVisit.patientConsent}</span>
-                  <span className="badge">Doctor Consent: {activeVisit.doctorConsent}</span>
+                  <span className="badge">
+                    {isIncomingRinging ? "Call: RINGING" : inVoiceCall ? "Call: CONNECTED" : "Call: IDLE"}
+                  </span>
+                  <span className="badge">
+                    {activeVisit.patientConsent === "GRANTED" ? (
+                      <ShieldCheck size={13} />
+                    ) : (
+                      <ShieldOff size={13} />
+                    )}
+                    Patient Consent: {activeVisit.patientConsent}
+                  </span>
+                  <span className="badge">
+                    {activeVisit.doctorConsent === "GRANTED" ? (
+                      <ShieldCheck size={13} />
+                    ) : (
+                      <ShieldOff size={13} />
+                    )}
+                    Doctor Consent: {activeVisit.doctorConsent}
+                  </span>
                   <span className={`badge ${dualConsentActive ? "badge-granted" : "badge-pending"}`}>
                     {dualConsentActive ? "DUAL CONSENT ACTIVE" : "ZERO STORAGE"}
                   </span>
@@ -681,8 +753,8 @@ export default function PatientPortal({ patient: initialPatient }) {
                   onClick={handleToggleCall}
                   disabled={busyAction === "call"}
                 >
-                  {callIsActive ? <PhoneOff size={15} /> : <PhoneCall size={15} />}
-                  {callIsActive ? "End Call" : "Join / Answer Call"}
+                  {inVoiceCall ? <PhoneOff size={15} /> : <PhoneCall size={15} />}
+                  {inVoiceCall ? "End Call" : isIncomingRinging ? "Accept Call" : "Join / Answer Call"}
                 </button>
 
                 <button
